@@ -1,7 +1,7 @@
 name: bookora-test
 services:
   mysql-test:
-    image: mysql:8.0.46
+    image: mysql:26.10.0.1
     container_name: bookstore-db-test
     environment:
       MYSQL_ROOT_PASSWORD: root
