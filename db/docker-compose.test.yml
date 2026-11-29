@@ -17,7 +17,7 @@ services:
       timeout: 3s
       retries: 30
   migrate:
-    image: flyway/flyway:13.12.2
+    image: flyway/flyway:13.13.0
     command: migrate
     depends_on:
       mysql-test:
