@@ -76,7 +76,7 @@ services:
     restart: "no"
 
   fe:
-    image: node:22.23.4-slim
+    image: node:26.13.1-slim
     working_dir: /app
     command: sh -c "npm install && npm run dev"
     environment:
