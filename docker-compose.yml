@@ -37,7 +37,7 @@ services:
       - dbdata:/var/lib/mysql
 
   migrate:
-    image: flyway/flyway:13.12.2
+    image: flyway/flyway:13.13.0
     command: migrate
     restart: "no"
     depends_on:
