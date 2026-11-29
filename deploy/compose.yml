@@ -12,7 +12,7 @@ services:
       retries: 12
       start_period: 10s
   migrate:
-    image: flyway/flyway:13.12.2
+    image: flyway/flyway:13.13.0
     profiles: [tools]
     command: migrate
     env_file: .env
