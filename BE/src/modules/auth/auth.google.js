@@ -3,13 +3,12 @@ import { config } from '../../config.js';
 import { query, withTx } from '../../db.js';
 import { AppError, forbidden, unauthorized } from '../../utils/errors.js';
 import { normalizeEmail } from '../../utils/text.js';
-import { uuid } from '../../utils/security.js';
-import { mergeGuestCart } from '../cart/cart.service.js';
-import { createSession } from './auth.service.js';
+import { createSocialCustomer, findGuestByEmail, startSession, upgradeGuest } from './auth.service.js';
+import { ROLE, ACCOUNT_STATUS } from '../../constants.js';
 
 let client;
 
-async function verifyGoogleToken(idToken) {
+export async function verifyGoogleToken(idToken) {
   if (!config.google.clientId) throw new AppError(503, 'GOOGLE_NOT_CONFIGURED', 'Chưa cấu hình GOOGLE_CLIENT_ID');
   client ??= new OAuth2Client(config.google.clientId);
   try {
@@ -20,10 +19,6 @@ async function verifyGoogleToken(idToken) {
   }
 }
 
-/**
- * Đăng nhập / đăng ký bằng Google (frontend lấy ID token qua Google Identity Services).
- * Email đã có: liên kết googleId; nếu tài khoản email chưa xác thực thì xóa mật khẩu cũ (người đăng ký trước không được giữ quyền vào).
- */
 export async function googleLogin({ idToken, ip, userAgent, cartSessionId }) {
   const g = await verifyGoogleToken(idToken);
   if (!g.email || !g.email_verified) throw forbidden('Email Google chưa được xác thực', 'GOOGLE_EMAIL_NOT_VERIFIED');
@@ -31,37 +26,32 @@ export async function googleLogin({ idToken, ip, userAgent, cartSessionId }) {
 
   return withTx(async (conn) => {
     let [acc] = await query('SELECT * FROM Account WHERE (googleId = ? OR email = ?) AND deletedAt IS NULL FOR UPDATE', [g.sub, email], conn);
-    if (acc && acc.role !== 'CUSTOMER') throw forbidden('Tài khoản nhân viên không đăng nhập bằng Google', 'GOOGLE_NOT_ALLOWED');
-    if (acc?.status === 'LOCKED') throw forbidden('Tài khoản đã bị khóa', 'ACCOUNT_LOCKED');
+    if (!acc) {
+      const guest = await findGuestByEmail(conn, email);
+      if (guest) {
+        await upgradeGuest(conn, guest.accountId, { email, googleId: g.sub });
+        [acc] = await query('SELECT * FROM Account WHERE accountId = ?', [guest.accountId], conn);
+      }
+    }
+    if (acc && acc.role !== ROLE.CUSTOMER) throw forbidden('Tài khoản nhân viên không đăng nhập bằng Google', 'GOOGLE_NOT_ALLOWED');
+    if (acc?.status === ACCOUNT_STATUS.GUEST)
+      throw forbidden('Email này gắn với đơn hàng đặt không cần tài khoản, chưa thể đăng nhập bằng Google', 'GUEST_ACCOUNT');
+    if (acc?.status === ACCOUNT_STATUS.LOCKED) throw forbidden('Tài khoản đã bị khóa', 'ACCOUNT_LOCKED');
     if (acc?.googleId && acc.googleId !== g.sub) throw forbidden('Email này đã liên kết với tài khoản Google khác', 'GOOGLE_ACCOUNT_MISMATCH');
 
     if (!acc) {
-      const accountId = uuid();
-      await query(
-        `INSERT INTO Account (accountId, email, passwordHash, role, status, emailVerifiedAt, googleId, termsAcceptedAt) VALUES (?,?,NULL,'CUSTOMER','ACTIVE',NOW(),?,NOW())`,
-        [accountId, email, g.sub],
-        conn,
-      );
-      await query(
-        'INSERT INTO Customer (customerId, accountId, fullName) VALUES (?,?,?)',
-        [uuid(), accountId, (g.name || email.split('@')[0]).slice(0, 100)],
-        conn,
-      );
+      const accountId = await createSocialCustomer(conn, { idColumn: 'googleId', socialId: g.sub, email, name: g.name, verified: true });
       [acc] = await query('SELECT * FROM Account WHERE accountId = ?', [accountId], conn);
-    } else if (!acc.googleId || acc.status === 'UNVERIFIED') {
+    } else if (!acc.googleId || acc.status === ACCOUNT_STATUS.UNVERIFIED) {
       await query(
         `UPDATE Account SET passwordHash = IF(status = 'UNVERIFIED', NULL, passwordHash), googleId = ?, status = 'ACTIVE', emailVerifiedAt = COALESCE(emailVerifiedAt, NOW()) WHERE accountId = ?`,
         [g.sub, acc.accountId],
         conn,
       );
-      if (acc.status === 'UNVERIFIED')
+      if (acc.status === ACCOUNT_STATUS.UNVERIFIED)
         await query(`UPDATE AuthToken SET revokedAt = NOW() WHERE accountId = ? AND usedAt IS NULL AND revokedAt IS NULL`, [acc.accountId], conn);
     }
 
-    await query('UPDATE Account SET lastLoginAt = NOW() WHERE accountId = ?', [acc.accountId], conn);
-    const session = await createSession(conn, acc, { ip, userAgent });
-    const [c] = await query('SELECT customerId FROM Customer WHERE accountId = ?', [acc.accountId], conn);
-    await mergeGuestCart(conn, cartSessionId, c?.customerId);
-    return { ...session, role: acc.role };
+    return startSession(conn, acc, { ip, userAgent, cartSessionId });
   });
 }

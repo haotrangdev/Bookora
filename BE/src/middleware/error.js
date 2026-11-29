@@ -23,17 +23,25 @@ export function errorHandler(err, req, res, _next) {
   } else if (err.name === 'MulterError') {
     status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
     code = err.code === 'LIMIT_FILE_SIZE' ? 'FILE_TOO_LARGE' : 'UPLOAD_ERROR';
-    message = err.code === 'LIMIT_FILE_SIZE' ? 'Ảnh tối đa 2 MB' : 'Tải tệp lên không hợp lệ';
+    message = err.code === 'LIMIT_FILE_SIZE' ? 'Tệp vượt dung lượng cho phép (ảnh bìa 2 MB)' : 'Tải tệp lên không hợp lệ';
   } else if (err.code === 'ER_DUP_ENTRY') {
     status = 409;
     code = 'DUPLICATE';
     message = 'Dữ liệu đã tồn tại';
+  } else if (err.errno === 3024) {
+    status = 504;
+    code = 'QUERY_TIMEOUT';
+    message = 'Báo cáo chạy quá lâu, hãy thu hẹp khoảng thời gian rồi thử lại';
+  } else if (err.message === 'Queue limit reached.') {
+    status = 503;
+    code = 'DB_BUSY';
+    message = 'Hệ thống đang quá tải, vui lòng thử lại sau';
   } else if (err.errno === 3819) {
     status = 422;
     code = 'CONSTRAINT_VIOLATION';
     message = 'Dữ liệu vi phạm ràng buộc';
   }
 
-  if (status >= 500) console.error(`[error] ${req.method} ${req.originalUrl}`, err);
+  if (status >= 500) res.err = err;
   res.status(status).json({ error: { code, message, ...(details ? { details } : {}), ...(config.isProd || status < 500 ? {} : { debug: err.message }) } });
 }

@@ -1,61 +1,106 @@
-import 'dotenv/config';
+import { parseArgs } from 'node:util';
 import { pool, query } from '../src/db.js';
-import { createEdition } from '../src/modules/catalog/catalog.service.js';
-import { createStaffAccount, register } from '../src/modules/auth/auth.service.js';
+import { call, clearCart, listBooks, login, pay, placeOrder } from './lib/http.js';
 
-const PASS = process.env.DEMO_PASSWORD || 'Demo12345';
-const BOOKS = [
-  ['Dế Mèn phiêu lưu ký', 'Tô Hoài', 'Thiếu nhi', 'NXB Kim Đồng', 68000, 0.2],
-  ['Tôi thấy hoa vàng trên cỏ xanh', 'Nguyễn Nhật Ánh', 'Văn học', 'NXB Trẻ', 125000, 0],
-  ['Mắt biếc', 'Nguyễn Nhật Ánh', 'Văn học', 'NXB Trẻ', 110000, 0.1],
-  ['Nhà giả kim', 'Paulo Coelho', 'Văn học', 'NXB Nhã Nam', 79000, 0],
-  ['Đắc nhân tâm', 'Dale Carnegie', 'Kỹ năng', 'NXB Tổng hợp', 86000, 0.15],
-  ['Sapiens: Lược sử loài người', 'Yuval Noah Harari', 'Khoa học', 'NXB Tri thức', 229000, 0],
-  ['Clean Code', 'Robert C. Martin', 'Công nghệ', 'NXB Prentice Hall', 450000, 0.1],
-  ['Lược sử thời gian', 'Stephen Hawking', 'Khoa học', 'NXB Trẻ', 98000, 0],
-  ['Cho tôi xin một vé đi tuổi thơ', 'Nguyễn Nhật Ánh', 'Văn học', 'NXB Trẻ', 82000, 0],
-  ['Atomic Habits', 'James Clear', 'Kỹ năng', 'NXB Thế giới', 189000, 0.2],
-  ['Truyện Kiều', 'Nguyễn Du', 'Văn học', 'NXB Văn học', 55000, 0],
-  ['Doraemon tập 1', 'Fujiko F. Fujio', 'Thiếu nhi', 'NXB Kim Đồng', 22000, 0],
-  ['Sách demo thanh toán', 'Bookora', 'Văn học', 'NXB Demo', 5000, 0],
-];
-const isbn = (n) => {
-  const d = `978604${String(n).padStart(6, '0')}`;
-  const s = [...d].reduce((a, c, i) => a + +c * (i % 2 ? 3 : 1), 0);
-  return d + ((10 - (s % 10)) % 10);
+const { values: opt } = parseArgs({ options: { orders: { type: 'string', default: '60' }, force: { type: 'boolean', default: false } } });
+const EMAILS = Array.from({ length: 8 }, (_, i) => `khach${i + 1}@demo.vn`);
+const COMMENTS = {
+  5: ['Sách rất hay, đáng đọc.', 'Nội dung cuốn hút, giao hàng nhanh.', 'Chất lượng in đẹp, rất hài lòng.', 'Đọc một mạch không dừng được.'],
+  4: ['Nội dung tốt, bìa đẹp.', 'Khá hay, đóng gói cẩn thận.', 'Sách ổn, đúng như mô tả.'],
+  3: ['Nội dung tạm được.', 'Sách ổn nhưng giấy hơi mỏng.'],
+  2: ['Nội dung chưa như kỳ vọng.'],
+  1: ['Không hợp với mình.'],
 };
-const skip = (e) => {
-  if (!['ER_DUP_ENTRY', 'DUPLICATE_ISBN'].includes(e.code) && e.status !== 409) throw e;
+const rnd = (n) => Math.floor(Math.random() * n);
+const pick = (a) => a[rnd(a.length)];
+const weighted = (pairs) => {
+  let r = Math.random() * pairs.reduce((s, [, w]) => s + w, 0);
+  return pairs.find(([, w]) => (r -= w) < 0)[0];
 };
+const sql = (d) => new Date(Date.now() - d * 864e5).toISOString().slice(0, 19).replace('T', ' ');
+const log = (name, ok, extra = '') => console.log(`  ${ok ? '✔' : '✘'} ${name}${extra ? ` — ${extra}` : ''}`);
+
+async function loadCatalog() {
+  const items = [];
+  for (let page = 1; page <= 6; page++) items.push(...(await listBooks({ sort: 'newest', page })));
+  return items.filter((b) => b.inStock);
+}
+
+async function seedOrders(tokens, catalog) {
+  const done = [];
+  const stats = { COMPLETED: 0, CONFIRMED: 0, PENDING_PAYMENT: 0, CANCELLED: 0, failed: 0 };
+  for (let n = 0; n < Number(opt.orders); n++) {
+    const token = pick(tokens);
+    const picked = new Map();
+    for (let k = 0; k < 1 + rnd(3); k++) picked.set(catalog[Math.floor(catalog.length * Math.random() ** 2)].editionId, 1 + rnd(2));
+    const outcome = weighted([
+      ['COMPLETED', 60],
+      ['CONFIRMED', 15],
+      ['PENDING_PAYMENT', 12],
+      ['CANCELLED', 13],
+    ]);
+    try {
+      await clearCart(token);
+      const order = await placeOrder(token, { items: [...picked], note: 'seed-demo' });
+      if (outcome === 'CANCELLED') await call('POST', `/api/orders/${order.orderId}/cancel`, { token, body: { reason: 'Đổi ý, không cần mua nữa' } });
+      if (outcome === 'COMPLETED' || outcome === 'CONFIRMED') {
+        const paid = await pay(order);
+        if (paid.status !== 200) throw new Error(`webhook SePay ${paid.status}: ${JSON.stringify(paid.data)}`);
+      }
+      if (outcome === 'COMPLETED') {
+        const age = 1 + rnd(28);
+        await query(`UPDATE Orders SET orderStatus = 'COMPLETED', createdAt = ?, confirmedAt = ?, deliveredAt = ?, completedAt = ? WHERE orderId = ?`, [
+          sql(age + 1),
+          sql(age + 1),
+          sql(age),
+          sql(age),
+          order.orderId,
+        ]);
+        await query(
+          'UPDATE OrderItem oi JOIN Edition e ON e.editionId = oi.editionId SET oi.costPrice = e.costPrice WHERE oi.orderId = ? AND oi.costPrice IS NULL',
+          [order.orderId],
+        );
+        done.push({ token, editionIds: [...picked.keys()] });
+      } else if (outcome === 'CONFIRMED') await query('UPDATE Orders SET createdAt = ? WHERE orderId = ?', [sql(rnd(3)), order.orderId]);
+      stats[outcome]++;
+    } catch (e) {
+      stats.failed++;
+      if (stats.failed <= 3) console.error('   ', e.message.slice(0, 200));
+    }
+  }
+  log('Đơn hàng', stats.failed < Number(opt.orders), JSON.stringify(stats));
+  return done;
+}
+
+async function seedReviews(done) {
+  let created = 0;
+  for (const { token, editionIds } of done)
+    for (const editionId of editionIds) {
+      if (Math.random() > 0.65) continue;
+      const rating = weighted([
+        [5, 45],
+        [4, 30],
+        [3, 15],
+        [2, 6],
+        [1, 4],
+      ]);
+      const r = await call('POST', '/api/reviews', { token, body: { editionId, rating, comment: pick(COMMENTS[rating]) } });
+      if (r.status === 201) created++;
+    }
+  log('Đánh giá', true, `${created} đánh giá`);
+}
 
 try {
-  const admin = await createStaffAccount({ email: 'admin@demo.vn', password: PASS, fullName: 'Admin Demo' }).catch((e) => skip(e));
-  await createStaffAccount({ email: 'kho@demo.vn', password: PASS, fullName: 'Nhân viên kho', role: 'STAFF', position: 'Nhân viên kho' }).catch(skip);
-  for (const i of [1, 2, 3]) {
-    const email = `khach${i}@demo.vn`;
-    await register({ email, password: PASS, fullName: `Khách Demo ${i}` }).catch(skip);
-    await query(`UPDATE Account SET status='ACTIVE', emailVerifiedAt=NOW() WHERE email=?`, [email]);
+  const [{ n }] = await query("SELECT COUNT(*) AS n FROM Orders WHERE note = 'seed-demo'");
+  if (n > 0 && !opt.force) {
+    console.log(`Đã có ${n} đơn demo, bỏ qua (dùng --force để tạo thêm)`);
+  } else {
+    console.log('Nạp dữ liệu demo qua API');
+    const tokens = await Promise.all(EMAILS.map((e) => login(e)));
+    const catalog = await loadCatalog();
+    if (!catalog.length) throw new Error('Chưa có sách giấy còn hàng, hãy chạy npm run db:up trước');
+    await seedReviews(await seedOrders(tokens, catalog));
   }
-  const actor = admin ?? { accountId: (await query(`SELECT accountId FROM Account WHERE email='admin@demo.vn'`))[0].accountId };
-  for (const [i, [title, author, category, publisher, listPrice, sale]] of BOOKS.entries()) {
-    const code = isbn(i + 1);
-    const r = await createEdition(actor, {
-      isbn: code,
-      title,
-      authors: [author],
-      categories: [category],
-      publisher,
-      format: 'Bìa mềm',
-      listPrice,
-      weightGram: 300,
-      businessStatus: 'ON_SALE',
-      salePrice: sale ? Math.round((listPrice * (1 - sale)) / 1000) * 1000 : null,
-    }).catch((e) => (skip(e), null));
-    if (!r) continue;
-    await query('UPDATE Inventory SET qtyOnHand = ? WHERE editionId = ?', [20 + ((i * 7) % 30), r.editionId]);
-    await query('UPDATE Edition SET costPrice = ? WHERE editionId = ?', [Math.round(listPrice * 0.6), r.editionId]);
-  }
-  console.log(`Xong. Tài khoản (mật khẩu ${PASS}): admin@demo.vn, kho@demo.vn, khach1..3@demo.vn`);
 } finally {
   await pool.end();
 }

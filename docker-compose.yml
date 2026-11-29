@@ -1,0 +1,97 @@
+x-be: &be
+  build: ./BE
+  env_file:
+    - ./BE/.env.example
+    - path: ./BE/.env
+      required: false
+  environment:
+    NODE_ENV: development
+    AUTO_COVER: "1"
+    DB_HOST: mysql
+    DB_PORT: 3306
+    DB_USER: root
+    DB_PASSWORD: root
+    DB_NAME: bookstore
+  depends_on:
+    mysql:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  mysql:
+    image: mysql:8.0.46
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: bookstore
+      TZ: UTC
+    ports: ["3307:3306"]
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci --character-set-client-handshake=FALSE
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h127.0.0.1 -uroot -proot -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+    volumes:
+      - dbdata:/var/lib/mysql
+
+  migrate:
+    image: flyway/flyway:13.12.2
+    command: migrate
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      FLYWAY_URL: jdbc:mysql://mysql:3306/bookstore?allowPublicKeyRetrieval=true&useSSL=false
+      FLYWAY_USER: root
+      FLYWAY_PASSWORD: root
+      FLYWAY_LOCATIONS: filesystem:/flyway/sql,filesystem:/flyway/demo
+      FLYWAY_CONNECT_RETRIES: 10
+    volumes:
+      - ./db/migrations:/flyway/sql:ro
+      - ./db/demo:/flyway/demo:ro
+
+  be:
+    <<: *be
+    ports: ["3000:3000"]
+    restart: unless-stopped
+    volumes:
+      - uploads:/app/uploads
+      - storage:/app/storage
+
+  seed-demo:
+    <<: *be
+    network_mode: service:be
+    depends_on:
+      mysql:
+        condition: service_healthy
+      be:
+        condition: service_started
+    command:
+      - sh
+      - -c
+      - until node -e "fetch('http://localhost:3000').then(()=>process.exit(0),()=>process.exit(1))"; do sleep 2; done; node scripts/seed-demo.js
+    restart: "no"
+
+  fe:
+    image: node:22.23.4-slim
+    working_dir: /app
+    command: sh -c "npm install && npm run dev"
+    environment:
+      BE_URL: http://be:3000
+      POLL: "1"
+    ports: ["5173:5173"]
+    depends_on:
+      be:
+        condition: service_started
+    volumes:
+      - ./FE:/app
+      - fe_modules:/app/node_modules
+
+volumes:
+  fe_modules:
+  dbdata:
+  uploads:
+  storage:

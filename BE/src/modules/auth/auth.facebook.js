@@ -2,9 +2,8 @@ import { config } from '../../config.js';
 import { query, withTx } from '../../db.js';
 import { AppError, conflict, forbidden, unauthorized } from '../../utils/errors.js';
 import { normalizeEmail } from '../../utils/text.js';
-import { uuid } from '../../utils/security.js';
-import { mergeGuestCart } from '../cart/cart.service.js';
-import { createSession, sendVerifyEmail, sendVerifyEmailIfDue } from './auth.service.js';
+import { createSocialCustomer, findGuestByEmail, sendClaimEmail, sendVerifyEmail, sendVerifyEmailIfDue, startSession } from './auth.service.js';
+import { ROLE, ACCOUNT_STATUS } from '../../constants.js';
 
 const TIMEOUT_MS = 8000;
 
@@ -20,11 +19,7 @@ async function graph(path, params) {
   return body;
 }
 
-/**
- * Token phải do CHÍNH app này cấp (debug_token kiểm app_id) — nếu không, token Facebook của app khác
- * có thể dùng để đăng nhập vào đây. Sau đó lấy id/tên/email từ /me và đối chiếu id với user_id của token.
- */
-async function verifyFacebookToken(accessToken) {
+export async function verifyFacebookToken(accessToken) {
   const { appId, appSecret } = config.facebook;
   if (!appId || !appSecret) throw new AppError(503, 'FACEBOOK_NOT_CONFIGURED', 'Chưa cấu hình FACEBOOK_APP_ID / FACEBOOK_APP_SECRET');
   const { data } = await graph('/debug_token', { input_token: accessToken, access_token: `${appId}|${appSecret}` });
@@ -34,17 +29,6 @@ async function verifyFacebookToken(accessToken) {
   return me;
 }
 
-/**
- * Đăng nhập / đăng ký bằng Facebook (frontend lấy access token qua Facebook JS SDK, scope public_profile,email).
- * Facebook KHÔNG bảo đảm email đã xác minh (khác Google) nên email từ Facebook không được tin:
- * - Đã liên kết facebookId + tài khoản ACTIVE => đăng nhập.
- * - Email chưa có tài khoản => tạo tài khoản UNVERIFIED (gắn facebookId) và gửi email xác thực; chỉ sau khi chủ email mở liên kết mới đăng nhập được
- *   => kẻ dựng tài khoản Facebook mang email của người khác không vào được.
- * - Email trùng tài khoản ĐANG HOẠT ĐỘNG chưa liên kết Facebook => không tự liên kết: 409 FACEBOOK_LINK_REQUIRED; chủ tài khoản đăng nhập
- *   bằng mật khẩu/Google rồi liên kết qua POST /api/auth/facebook/link (linkFacebook).
- * - Email trùng tài khoản mật khẩu CHƯA xác thực => 403 EMAIL_NOT_VERIFIED, không gắn facebookId, không đổi mật khẩu.
- * Facebook không phải lúc nào cũng trả email (đăng ký bằng số điện thoại, hoặc từ chối quyền email) => từ chối, vì Account.email là bắt buộc.
- */
 export async function facebookLogin({ accessToken, ip, userAgent, cartSessionId }) {
   const f = await verifyFacebookToken(accessToken);
   if (!f.email) throw forbidden('Tài khoản Facebook không cung cấp email. Hãy cấp quyền email hoặc dùng cách đăng nhập khác.', 'FACEBOOK_EMAIL_MISSING');
@@ -54,11 +38,13 @@ export async function facebookLogin({ accessToken, ip, userAgent, cartSessionId 
     let [acc] = await query('SELECT * FROM Account WHERE facebookId = ? AND deletedAt IS NULL FOR UPDATE', [f.id], conn);
     const byFacebook = !!acc;
     if (!acc) [acc] = await query('SELECT * FROM Account WHERE email = ? AND deletedAt IS NULL FOR UPDATE', [email], conn);
-    if (acc && acc.role !== 'CUSTOMER') throw forbidden('Tài khoản nhân viên không đăng nhập bằng Facebook', 'FACEBOOK_NOT_ALLOWED');
-    if (acc?.status === 'LOCKED') throw forbidden('Tài khoản đã bị khóa', 'ACCOUNT_LOCKED');
+    if (acc && acc.role !== ROLE.CUSTOMER) throw forbidden('Tài khoản nhân viên không đăng nhập bằng Facebook', 'FACEBOOK_NOT_ALLOWED');
+    if (acc?.status === ACCOUNT_STATUS.GUEST)
+      throw forbidden('Email này gắn với đơn hàng đặt không cần tài khoản, chưa thể đăng nhập bằng Facebook', 'GUEST_ACCOUNT');
+    if (acc?.status === ACCOUNT_STATUS.LOCKED) throw forbidden('Tài khoản đã bị khóa', 'ACCOUNT_LOCKED');
     if (acc?.facebookId && acc.facebookId !== f.id) throw forbidden('Email này đã liên kết với tài khoản Facebook khác', 'FACEBOOK_ACCOUNT_MISMATCH');
     if (acc && !byFacebook) {
-      if (acc.status === 'UNVERIFIED')
+      if (acc.status === ACCOUNT_STATUS.UNVERIFIED)
         throw forbidden(
           'Email này đã được đăng ký nhưng chưa xác thực. Hãy xác thực email trước, rồi liên kết Facebook sau khi đăng nhập.',
           'EMAIL_NOT_VERIFIED',
@@ -70,32 +56,24 @@ export async function facebookLogin({ accessToken, ip, userAgent, cartSessionId 
     }
 
     if (!acc) {
-      const accountId = uuid();
-      await query(
-        `INSERT INTO Account (accountId, email, passwordHash, role, status, emailVerifiedAt, facebookId, termsAcceptedAt) VALUES (?,?,NULL,'CUSTOMER','UNVERIFIED',NULL,?,NOW())`,
-        [accountId, email, f.id],
-        conn,
-      );
-      await query(
-        'INSERT INTO Customer (customerId, accountId, fullName) VALUES (?,?,?)',
-        [uuid(), accountId, (f.name || email.split('@')[0]).slice(0, 100)],
-        conn,
-      );
+      const guest = await findGuestByEmail(conn, email);
+      if (guest) {
+        await sendClaimEmail(conn, guest.accountId, email);
+        return { pending: true };
+      }
+    }
+    if (!acc) {
+      const accountId = await createSocialCustomer(conn, { idColumn: 'facebookId', socialId: f.id, email, name: f.name, verified: false });
       await sendVerifyEmail(conn, accountId, email, { fresh: true });
       return { pending: true };
     }
-    if (acc.status === 'UNVERIFIED') {
+    if (acc.status === ACCOUNT_STATUS.UNVERIFIED) {
       await sendVerifyEmailIfDue(conn, acc.accountId, email);
       return { pending: true };
     }
 
-    await query('UPDATE Account SET lastLoginAt = NOW() WHERE accountId = ?', [acc.accountId], conn);
-    const session = await createSession(conn, acc, { ip, userAgent });
-    const [c] = await query('SELECT customerId FROM Customer WHERE accountId = ?', [acc.accountId], conn);
-    await mergeGuestCart(conn, cartSessionId, c?.customerId);
-    return { ...session, role: acc.role };
+    return startSession(conn, acc, { ip, userAgent, cartSessionId });
   });
-  // Ném SAU khi transaction đã commit để tài khoản UNVERIFIED và email xác thực được lưu
   if (out.pending)
     throw forbidden(
       'Chúng tôi đã gửi email xác thực tới địa chỉ email Facebook của bạn. Hãy mở liên kết rồi đăng nhập lại bằng Facebook.',
@@ -104,16 +82,12 @@ export async function facebookLogin({ accessToken, ip, userAgent, cartSessionId 
   return out;
 }
 
-/**
- * Liên kết Facebook vào tài khoản đang đăng nhập (đã chứng minh quyền sở hữu bằng mật khẩu/Google). Không cần trùng email.
- * Một Facebook chỉ gắn với một tài khoản; tài khoản đã gắn Facebook khác thì không ghi đè.
- */
 export async function linkFacebook(user, accessToken) {
   const f = await verifyFacebookToken(accessToken);
   return withTx(async (conn) => {
     const [acc] = await query('SELECT accountId, role, facebookId FROM Account WHERE accountId = ? AND deletedAt IS NULL FOR UPDATE', [user.accountId], conn);
     if (!acc) throw unauthorized();
-    if (acc.role !== 'CUSTOMER') throw forbidden('Tài khoản nhân viên không liên kết Facebook', 'FACEBOOK_NOT_ALLOWED');
+    if (acc.role !== ROLE.CUSTOMER) throw forbidden('Tài khoản nhân viên không liên kết Facebook', 'FACEBOOK_NOT_ALLOWED');
     if (acc.facebookId === f.id) return { linked: true };
     if (acc.facebookId) throw conflict('Tài khoản đã liên kết với một tài khoản Facebook khác', 'FACEBOOK_ALREADY_LINKED');
     const [taken] = await query('SELECT accountId FROM Account WHERE facebookId = ? AND deletedAt IS NULL', [f.id], conn);

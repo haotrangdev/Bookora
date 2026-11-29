@@ -1,24 +1,19 @@
-import { pool, query, withTx } from '../../db.js';
+import { query, withNamedLock, withTx } from '../../db.js';
 import { uuid } from '../../utils/security.js';
-import { escapeLike } from '../../utils/text.js';
-import { audit } from '../../services/audit.js';
+import { audit } from '../../lib/audit.js';
 import { notFound, conflict, unprocessable } from '../../utils/errors.js';
+import { CODE_STATUS, DISCOUNT_TYPE } from '../../constants.js';
+import { logger } from '../../lib/logger.js';
+import { soldSql } from './promotion.query.js';
 
-const PAGE_SIZE = 20;
-const MAX_REPORTED = 20; // số ấn bản vi phạm tối đa trả về trong thông báo lỗi
+const MAX_REPORTED = 20;
 
-/** Giá sau khuyến mãi (đồng, số nguyên). PERCENT làm tròn tới đồng gần nhất. */
 export function promoPrice(listPrice, discountType, discountValue) {
-  const off = discountType === 'PERCENT' ? Math.round((listPrice * discountValue) / 100) : Math.round(discountValue);
+  const off = discountType === DISCOUNT_TYPE.PERCENT ? Math.round((listPrice * discountValue) / 100) : Math.round(discountValue);
   return listPrice - off;
 }
-/** Cùng công thức, viết bằng SQL để kiểm tra hàng loạt. */
-const priceSql = (type) => (type === 'PERCENT' ? 'e.listPrice - ROUND(e.listPrice * ? / 100)' : 'e.listPrice - ?');
+const priceSql = (type) => (type === DISCOUNT_TYPE.PERCENT ? 'e.listPrice - ROUND(e.listPrice * ? / 100)' : 'e.listPrice - ?');
 
-/**
- * Điều kiện chọn ấn bản theo phạm vi. `tgt` = { sql, params }: tập targetId (danh sách trực tiếp hoặc truy vấn PromotionTarget).
- * Thể loại: tính thể loại được chọn và các thể loại con trực tiếp (cùng quy tắc với bộ lọc sách).
- */
 function scopeCondition(scopeType, tgt) {
   switch (scopeType) {
     case 'EDITION':
@@ -37,16 +32,6 @@ function scopeCondition(scopeType, tgt) {
   }
 }
 
-/** Tên đối tượng cho thông báo/chi tiết. */
-const phaseSql = `CASE WHEN p.status = 'INACTIVE' THEN 'PAUSED'
-                       WHEN p.status = 'EXPIRED' OR p.endAt <= NOW() THEN 'ENDED'
-                       WHEN p.startAt > NOW() THEN 'SCHEDULED' ELSE 'RUNNING' END`;
-
-// ---------------------------------------------------------------------------
-// Kiểm tra dữ liệu chiến dịch
-// ---------------------------------------------------------------------------
-
-/** Chuyển danh sách đầu vào (ISBN hoặc id) thành id đối tượng, báo lỗi nếu có mục không tồn tại. */
 async function resolveTargets(conn, scopeType, targets) {
   const uniq = [...new Set(targets)];
   if (scopeType === 'ISBN_LIST') {
@@ -64,11 +49,6 @@ async function resolveTargets(conn, scopeType, targets) {
   return uniq;
 }
 
-/**
- * Kiểm tra giá khuyến mãi trên toàn bộ ấn bản thuộc phạm vi:
- *  - giá sau KM phải >= 1 đồng
- *  - giá thấp hơn giá vốn bình quân => chặn, trừ khi admin xác nhận bán lỗ kèm lý do.
- */
 async function checkPricing(conn, { scopeType, targetIds, discountType, discountValue, allowBelowCost }) {
   const tgt = { sql: '(?)', params: [targetIds] };
   const sc = scopeCondition(scopeType, tgt);
@@ -100,67 +80,14 @@ async function checkPricing(conn, { scopeType, targetIds, discountType, discount
   return { matchedEditions: n };
 }
 
-// ---------------------------------------------------------------------------
-// CRUD
-// ---------------------------------------------------------------------------
-
-export async function listPromotions({ q, phase, page }) {
-  const where = [],
-    params = [];
-  if (q) {
-    where.push('p.name LIKE ?');
-    params.push(`%${escapeLike(q)}%`);
-  }
-  if (phase) {
-    where.push(`${phaseSql} = ?`);
-    params.push(phase);
-  }
-  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const [{ total }] = await query(`SELECT COUNT(*) AS total FROM Promotion p ${w}`, params);
-  const items = await query(
-    `SELECT p.promotionId, p.name, p.scopeType, p.discountType, p.discountValue, p.startAt, p.endAt, p.status,
-            ${phaseSql} AS phase, p.allowBelowCost,
-            (SELECT COUNT(*) FROM PromotionTarget t WHERE t.promotionId = p.promotionId) AS targetCount,
-            (SELECT COUNT(*) FROM Edition e WHERE e.salePromotionId = p.promotionId) AS appliedEditions
-       FROM Promotion p ${w} ORDER BY p.startAt DESC, p.promotionId LIMIT ? OFFSET ?`,
-    [...params, PAGE_SIZE, (page - 1) * PAGE_SIZE],
-  );
-  return { items, page, pageSize: PAGE_SIZE, total, totalPages: Math.ceil(total / PAGE_SIZE) };
-}
-
-async function loadTargets(conn, promo) {
-  const ids = (await query('SELECT targetId FROM PromotionTarget WHERE promotionId = ?', [promo.promotionId], conn)).map((r) => r.targetId);
-  if (!ids.length) return [];
-  switch (promo.scopeType) {
-    case 'CATEGORY':
-      return query('SELECT categoryId AS id, name FROM Category WHERE categoryId IN (?) ORDER BY name', [ids], conn);
-    case 'PUBLISHER':
-      return query('SELECT publisherId AS id, name FROM Publisher WHERE publisherId IN (?) ORDER BY name', [ids], conn);
-    default:
-      return query(
-        `SELECT e.editionId AS id, e.isbn, w.title AS name FROM Edition e JOIN Work w ON w.workId = e.workId WHERE e.editionId IN (?) ORDER BY w.title`,
-        [ids],
-        conn,
-      );
-  }
-}
-
-export async function getPromotion(promotionId) {
-  const [p] = await query(`SELECT p.*, ${phaseSql} AS phase FROM Promotion p WHERE p.promotionId = ?`, [promotionId]);
-  if (!p) throw notFound('Không tìm thấy chiến dịch khuyến mãi');
-  const targets = await loadTargets(pool, p);
-  const [{ appliedEditions }] = await query('SELECT COUNT(*) AS appliedEditions FROM Edition WHERE salePromotionId = ?', [promotionId]);
-  return { ...p, targets, appliedEditions };
-}
-
 export async function createPromotion(actor, d) {
   const out = await withTx(async (conn) => {
     const targetIds = await resolveTargets(conn, d.scopeType, d.targets);
     const { matchedEditions } = await checkPricing(conn, { ...d, targetIds });
     const promotionId = uuid();
     await query(
-      `INSERT INTO Promotion (promotionId, name, scopeType, discountType, discountValue, startAt, endAt, status, allowBelowCost, belowCostReason, createdBy)
-       VALUES (?,?,?,?,?,?,?, 'ACTIVE', ?,?,?)`,
+      `INSERT INTO Promotion (promotionId, name, scopeType, discountType, discountValue, startAt, endAt, status, allowBelowCost, belowCostReason, maxQty, createdBy)
+       VALUES (?,?,?,?,?,?,?, 'ACTIVE', ?,?,?,?)`,
       [
         promotionId,
         d.name,
@@ -171,6 +98,7 @@ export async function createPromotion(actor, d) {
         d.endAt,
         d.allowBelowCost,
         d.allowBelowCost ? d.belowCostReason : null,
+        d.maxQty ?? null,
         actor.staffId,
       ],
       conn,
@@ -186,7 +114,7 @@ export async function createPromotion(actor, d) {
     });
     return { promotionId, matchedEditions };
   });
-  await applyPromotions().catch((e) => console.error('[promotion] apply:', e.message)); // áp ngay nếu đã đến giờ
+  await applyPromotions().catch((e) => logger.error({ err: e, scope: 'promotion' }, 'apply'));
   return out;
 }
 
@@ -196,7 +124,7 @@ export async function updatePromotion(actor, promotionId, patch) {
     if (!cur) throw notFound('Không tìm thấy chiến dịch khuyến mãi');
 
     const next = { ...cur };
-    for (const k of ['name', 'scopeType', 'discountType', 'discountValue', 'startAt', 'endAt', 'status', 'allowBelowCost']) {
+    for (const k of ['name', 'scopeType', 'discountType', 'discountValue', 'startAt', 'endAt', 'status', 'allowBelowCost', 'maxQty']) {
       if (patch[k] !== undefined) next[k] = patch[k];
     }
     if (patch.allowBelowCost !== undefined || patch.belowCostReason !== undefined) {
@@ -205,8 +133,7 @@ export async function updatePromotion(actor, promotionId, patch) {
     if (next.allowBelowCost && !next.belowCostReason) throw unprocessable('Bán lỗ phải kèm lý do', 'BELOW_COST_REASON_REQUIRED');
     if (!(next.startAt < next.endAt)) throw unprocessable('Thời gian bắt đầu phải trước thời gian kết thúc', 'INVALID_TIME_RANGE');
 
-    // Chiến dịch đã hết hạn: chỉ sửa được khi gia hạn (endAt ở tương lai) => chạy lại
-    if (cur.status === 'EXPIRED') {
+    if (cur.status === CODE_STATUS.EXPIRED) {
       if (next.endAt <= new Date())
         throw conflict('Chiến dịch đã kết thúc. Hãy gia hạn (đặt thời gian kết thúc ở tương lai) hoặc tạo chiến dịch mới', 'PROMOTION_ENDED');
       if (patch.status === undefined) next.status = 'ACTIVE';
@@ -219,7 +146,6 @@ export async function updatePromotion(actor, promotionId, patch) {
     if (patch.targets) targetIds = await resolveTargets(conn, next.scopeType, patch.targets);
     else targetIds = (await query('SELECT targetId FROM PromotionTarget WHERE promotionId = ?', [promotionId], conn)).map((r) => r.targetId);
 
-    // Kiểm tra lại giá khi đổi mức giảm / phạm vi / bỏ xác nhận bán lỗ
     const pricingChanged = patch.targets || ['scopeType', 'discountType', 'discountValue', 'allowBelowCost'].some((k) => patch[k] !== undefined);
     if (pricingChanged)
       await checkPricing(conn, {
@@ -234,10 +160,11 @@ export async function updatePromotion(actor, promotionId, patch) {
       params = [],
       oldValue = {},
       newValue = {};
-    for (const k of ['name', 'scopeType', 'discountType', 'discountValue', 'startAt', 'endAt', 'status', 'allowBelowCost', 'belowCostReason']) {
+    for (const k of ['name', 'scopeType', 'discountType', 'discountValue', 'startAt', 'endAt', 'status', 'allowBelowCost', 'belowCostReason', 'maxQty']) {
       const a = cur[k],
         b = next[k];
-      const same = a instanceof Date ? a.getTime() === new Date(b).getTime() : k === 'allowBelowCost' ? Number(a) === Number(b) : String(a) === String(b);
+      const same =
+        a instanceof Date ? a.getTime() === new Date(b).getTime() : k === 'allowBelowCost' ? Number(a) === Number(b) : String(a ?? null) === String(b ?? null);
       if (same) continue;
       sets.push(`${k} = ?`);
       params.push(b);
@@ -262,11 +189,10 @@ export async function updatePromotion(actor, promotionId, patch) {
     });
     return { promotionId, changed: true };
   });
-  if (out.changed) await applyPromotions().catch((e) => console.error('[promotion] apply:', e.message));
+  if (out.changed) await applyPromotions().catch((e) => logger.error({ err: e, scope: 'promotion' }, 'apply'));
   return out;
 }
 
-/** Chiến dịch chưa bắt đầu => xóa hẳn. Đã bắt đầu => chỉ dừng (INACTIVE) để giữ lịch sử. */
 export async function removePromotion(actor, promotionId) {
   const out = await withTx(async (conn) => {
     const [cur] = await query('SELECT * FROM Promotion WHERE promotionId = ? FOR UPDATE', [promotionId], conn);
@@ -278,7 +204,7 @@ export async function removePromotion(actor, promotionId) {
       await audit(conn, { actorId: actor.accountId, action: 'DELETE', entityType: 'PROMOTION', entityId: promotionId, oldValue: cur });
       return { deleted: true };
     }
-    if (cur.status !== 'INACTIVE') {
+    if (cur.status !== CODE_STATUS.INACTIVE) {
       await query(`UPDATE Promotion SET status = 'INACTIVE' WHERE promotionId = ?`, [promotionId], conn);
       await audit(conn, {
         actorId: actor.accountId,
@@ -291,106 +217,129 @@ export async function removePromotion(actor, promotionId) {
     }
     return { deleted: false, status: 'INACTIVE' };
   });
-  await applyPromotions().catch((e) => console.error('[promotion] apply:', e.message)); // gỡ giá KM ngay
+  await applyPromotions().catch((e) => logger.error({ err: e, scope: 'promotion' }, 'apply'));
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Job: áp dụng / gỡ giá khuyến mãi
-// ---------------------------------------------------------------------------
-
-/** Khóa toàn cục (theo tên) trên một kết nối riêng: nhiều instance cùng chạy job không giẫm lên nhau. */
-async function withNamedLock(name, fn) {
-  const conn = await pool.getConnection();
-  try {
-    const [[{ got }]] = await conn.query('SELECT GET_LOCK(?, 10) AS got', [name]);
-    if (got !== 1) return null;
-    try {
-      return await fn(conn);
-    } finally {
-      await conn.query('SELECT RELEASE_LOCK(?)', [name]).catch(() => {});
-    }
-  } finally {
-    conn.release();
-  }
-}
-
-/**
- * Đồng bộ Edition.salePrice với các chiến dịch đang chạy:
- *  1. chiến dịch quá hạn => EXPIRED;
- *  2. mỗi ấn bản lấy giá THẤP NHẤT trong các chiến dịch đang chạy;
- *  3. ấn bản có giá KM nhập tay (salePromotionId NULL) chỉ bị thay khi giá chiến dịch thấp hơn;
- *  4. ấn bản hết chiến dịch => gỡ giá KM;
- *  5. không tự bán lỗ: chiến dịch chưa xác nhận bán lỗ bị bỏ qua với ấn bản mà giá vốn (đã đổi do nhập hàng) cao hơn giá KM.
- */
 export async function applyPromotions() {
-  return withNamedLock('bookstore:promotion_apply', async (conn) => {
-    await conn.beginTransaction();
-    try {
-      const expired = (await conn.query(`UPDATE Promotion SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND endAt <= NOW()`))[0].affectedRows;
+  return withNamedLock(
+    'bookstore:promotion_apply',
+    async (conn) => {
+      await conn.beginTransaction();
+      try {
+        const expired = (await conn.query(`UPDATE Promotion SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND endAt <= NOW()`))[0].affectedRows;
 
-      const running = await query(`SELECT * FROM Promotion WHERE status = 'ACTIVE' AND startAt <= NOW() AND endAt > NOW()`, [], conn);
-      const best = new Map(); // editionId => { price, promotionId }
-      let skippedBelowCost = 0;
-      for (const p of running) {
-        const sc = scopeCondition(p.scopeType, { sql: '(SELECT targetId FROM PromotionTarget WHERE promotionId = ?)', params: [p.promotionId] });
-        const rows = await query(`SELECT e.editionId, e.listPrice, e.costPrice FROM Edition e WHERE ${sc.sql}`, sc.params, conn);
-        for (const e of rows) {
-          const price = promoPrice(e.listPrice, p.discountType, p.discountValue);
-          if (price < 1 || price >= e.listPrice) continue;
-          if (!p.allowBelowCost && e.costPrice > 0 && price < e.costPrice) {
-            skippedBelowCost++;
-            continue;
+        const running = await query(
+          `SELECT x.* FROM (
+           SELECT p.*, ${soldSql('p.promotionId')} AS soldQty
+             FROM Promotion p WHERE p.status = 'ACTIVE' AND p.startAt <= NOW() AND p.endAt > NOW()
+         ) x WHERE x.maxQty IS NULL OR x.maxQty > x.soldQty`,
+          [],
+          conn,
+        );
+        const best = new Map();
+        let skippedBelowCost = 0;
+        for (const p of running) {
+          const sc = scopeCondition(p.scopeType, { sql: '(SELECT targetId FROM PromotionTarget WHERE promotionId = ?)', params: [p.promotionId] });
+          const rows = await query(`SELECT e.editionId, e.listPrice, e.costPrice FROM Edition e WHERE e.recalledAt IS NULL AND ${sc.sql}`, sc.params, conn);
+          for (const e of rows) {
+            const price = promoPrice(e.listPrice, p.discountType, p.discountValue);
+            if (price < 1 || price >= e.listPrice) continue;
+            if (!p.allowBelowCost && e.costPrice > 0 && price < e.costPrice) {
+              skippedBelowCost++;
+              continue;
+            }
+            const b = best.get(e.editionId);
+            if (!b || price < b.price || (price === b.price && p.promotionId < b.promotionId)) best.set(e.editionId, { price, promotionId: p.promotionId });
           }
-          const b = best.get(e.editionId);
-          if (!b || price < b.price || (price === b.price && p.promotionId < b.promotionId)) best.set(e.editionId, { price, promotionId: p.promotionId });
         }
-      }
 
-      const managed = await query('SELECT editionId, salePrice, salePromotionId FROM Edition WHERE salePromotionId IS NOT NULL', [], conn);
-      const managedMap = new Map(managed.map((r) => [r.editionId, r]));
-      let applied = 0,
-        cleared = 0;
-
-      if (best.size) {
-        const cur = new Map();
-        const ids = [...best.keys()];
-        for (let i = 0; i < ids.length; i += 1000) {
-          const rows = await query(
-            'SELECT editionId, salePrice, salePromotionId FROM Edition WHERE editionId IN (?) FOR UPDATE',
-            [ids.slice(i, i + 1000)],
+        const managed = await query('SELECT editionId FROM Edition WHERE salePromotionId IS NOT NULL', [], conn);
+        const changes = [];
+        if (best.size) {
+          const cur = new Map();
+          const ids = [...best.keys()];
+          for (let i = 0; i < ids.length; i += 1000) {
+            const rows = await query(
+              'SELECT editionId, salePrice, salePromotionId FROM Edition WHERE editionId IN (?) FOR UPDATE',
+              [ids.slice(i, i + 1000)],
+              conn,
+            );
+            rows.forEach((r) => cur.set(r.editionId, r));
+          }
+          for (const [editionId, b] of best) {
+            const c = cur.get(editionId);
+            if (!c) continue;
+            if (c.salePromotionId == null && c.salePrice != null && c.salePrice <= b.price) continue;
+            if (c.salePrice === b.price && c.salePromotionId === b.promotionId) continue;
+            changes.push([editionId, b.price, b.promotionId]);
+          }
+        }
+        for (let i = 0; i < changes.length; i += 500) {
+          const chunk = changes.slice(i, i + 500);
+          const cases = (col) => `${col} = CASE editionId ${chunk.map(() => 'WHEN ? THEN ?').join(' ')} END`;
+          await query(
+            `UPDATE Edition SET ${cases('salePrice')}, ${cases('salePromotionId')} WHERE editionId IN (?)`,
+            [...chunk.flatMap((c) => [c[0], c[1]]), ...chunk.flatMap((c) => [c[0], c[2]]), chunk.map((c) => c[0])],
             conn,
           );
-          rows.forEach((r) => cur.set(r.editionId, r));
         }
-        for (const [editionId, b] of best) {
-          const c = cur.get(editionId);
-          if (!c) continue;
-          if (c.salePromotionId == null && c.salePrice != null && c.salePrice <= b.price) continue; // giá nhập tay đang thấp hơn/bằng
-          if (c.salePrice === b.price && c.salePromotionId === b.promotionId) continue;
-          await query('UPDATE Edition SET salePrice = ?, salePromotionId = ? WHERE editionId = ?', [b.price, b.promotionId, editionId], conn);
-          applied++;
+        const stale = managed.filter((r) => !best.has(r.editionId)).map((r) => r.editionId);
+        for (let i = 0; i < stale.length; i += 1000) {
+          await query('UPDATE Edition SET salePrice = NULL, salePromotionId = NULL WHERE editionId IN (?)', [stale.slice(i, i + 1000)], conn);
         }
-      }
-      for (const [editionId] of managedMap) {
-        if (best.has(editionId)) continue;
-        await query('UPDATE Edition SET salePrice = NULL, salePromotionId = NULL WHERE editionId = ?', [editionId], conn);
-        cleared++;
-      }
+        const applied = changes.length;
+        const cleared = stale.length;
 
-      if (applied || cleared || expired) {
-        await audit(conn, {
-          actorId: null,
-          action: 'APPLY',
-          entityType: 'PROMOTION_JOB',
-          newValue: { applied, cleared, expiredPromotions: expired, skippedBelowCost },
-        });
+        if (applied || cleared || expired) {
+          await audit(conn, {
+            actorId: null,
+            action: 'APPLY',
+            entityType: 'PROMOTION_JOB',
+            newValue: { applied, cleared, expiredPromotions: expired, skippedBelowCost },
+          });
+        }
+        await conn.commit();
+        return { applied, cleared, expired, skippedBelowCost };
+      } catch (err) {
+        await conn.rollback();
+        throw err;
       }
-      await conn.commit();
-      return { applied, cleared, expired, skippedBelowCost };
-    } catch (err) {
-      await conn.rollback();
-      throw err;
+    },
+    10,
+  );
+}
+
+export async function assertPromotionQuota(conn, items) {
+  if (!items.length) return;
+  const editions = await query(
+    'SELECT editionId, salePromotionId, salePrice FROM Edition WHERE editionId IN (?) AND salePromotionId IS NOT NULL',
+    [items.map((i) => i.editionId)],
+    conn,
+  );
+  const promoOf = new Map(editions.map((e) => [e.editionId, e]));
+  const wanted = new Map();
+  for (const i of items) {
+    const e = promoOf.get(i.editionId);
+    if (e && e.salePrice === i.unitPrice) wanted.set(e.salePromotionId, (wanted.get(e.salePromotionId) ?? 0) + i.quantity);
+  }
+  if (!wanted.size) return;
+  const promos = await query(
+    'SELECT promotionId, name, maxQty FROM Promotion WHERE promotionId IN (?) AND maxQty IS NOT NULL ORDER BY promotionId FOR UPDATE',
+    [[...wanted.keys()]],
+    conn,
+  );
+  for (const p of promos) {
+    const [{ sold }] = await query(`SELECT ${soldSql('?')} AS sold`, [p.promotionId, p.promotionId], conn);
+    const remaining = Math.max(0, p.maxQty - Number(sold));
+    if (wanted.get(p.promotionId) > remaining) {
+      throw conflict(
+        remaining > 0
+          ? `Chương trình "${p.name}" chỉ còn ${remaining} suất giá khuyến mãi, vui lòng giảm số lượng`
+          : `Chương trình "${p.name}" đã hết suất giá khuyến mãi`,
+        'PROMO_QUOTA_EXCEEDED',
+        { promotionId: p.promotionId, remaining },
+      );
     }
-  });
+  }
 }

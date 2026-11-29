@@ -1,0 +1,32 @@
+name: bookora-test
+services:
+  mysql-test:
+    image: mysql:8.0.46
+    container_name: bookstore-db-test
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: bookstore_test
+      TZ: UTC
+    ports: ["3308:3306"]
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci --character-set-client-handshake=FALSE
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-proot"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  migrate:
+    image: flyway/flyway:13.12.2
+    command: migrate
+    depends_on:
+      mysql-test:
+        condition: service_healthy
+    environment:
+      FLYWAY_URL: jdbc:mysql://mysql-test:3306/bookstore_test?allowPublicKeyRetrieval=true&useSSL=false
+      FLYWAY_USER: root
+      FLYWAY_PASSWORD: root
+      FLYWAY_LOCATIONS: filesystem:/flyway/sql
+      FLYWAY_CONNECT_RETRIES: 10
+    volumes:
+      - ./migrations:/flyway/sql:ro

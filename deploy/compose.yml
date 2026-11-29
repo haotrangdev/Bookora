@@ -1,0 +1,31 @@
+name: bookora
+services:
+  api:
+    image: ${IMAGE}:${IMAGE_TAG}
+    env_file: .env
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+  migrate:
+    image: flyway/flyway:13.12.2
+    profiles: [tools]
+    command: migrate
+    env_file: .env
+    environment:
+      FLYWAY_URL: jdbc:mysql://${DB_HOST}:${DB_PORT:-3306}/${DB_NAME}
+      FLYWAY_USER: ${DB_USER}
+      FLYWAY_PASSWORD: ${DB_PASSWORD}
+      FLYWAY_LOCATIONS: filesystem:/flyway/sql
+      FLYWAY_CONNECT_RETRIES: 10
+    volumes:
+      - ./migrations:/flyway/sql:ro
+  backup:
+    image: mysql:8.0.46
+    profiles: [tools]
+    env_file: .env
+    entrypoint: ["sh", "-c", "MYSQL_PWD=$$DB_PASSWORD exec mysqldump -h$$DB_HOST -P$${DB_PORT:-3306} -u$$DB_USER --single-transaction --routines --triggers $$DB_NAME"]

@@ -1,0 +1,77 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      migrate:
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag image cần chạy (vd sha-<40 ký tự>); dùng để rollback tay
+        type: string
+        required: true
+      migrate:
+        description: Chạy migration trước khi đổi image
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+      DIR: ${{ secrets.DEPLOY_PATH }}
+      SSH: ssh -i ~/.ssh/id -o BatchMode=yes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Chuẩn bị SSH
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id
+          chmod 600 ~/.ssh/id
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Đẩy compose, script, migration
+        run: |
+          $SSH "$TARGET" "mkdir -p '$DIR'"
+          scp -i ~/.ssh/id -r deploy/compose.yml deploy/deploy.sh db/migrations "$TARGET:$DIR/"
+      - name: Deploy (migrate, đổi image, smoke nội bộ, tự rollback)
+        env:
+          TAG: ${{ inputs.tag }}
+          MIGRATE: ${{ inputs.migrate && '1' || '0' }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}-be
+          printf '%s' "$GHCR_TOKEN" | $SSH "$TARGET" "docker login ghcr.io -u '${{ github.actor }}' --password-stdin >/dev/null"
+          $SSH "$TARGET" "cd '$DIR' && IMAGE=$image ./deploy.sh deploy '$TAG' $MIGRATE; rc=\$?; docker logout ghcr.io >/dev/null; exit \$rc"
+      - id: public
+        name: Smoke test qua domain công khai
+        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors "${{ vars.APP_URL }}/health"
+      - name: Rollback khi smoke công khai lỗi
+        if: failure() && steps.public.outcome == 'failure'
+        run: $SSH "$TARGET" "cd '$DIR' && IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-be ./deploy.sh rollback"
+      - name: Báo khi deploy lỗi
+        if: failure()
+        env:
+          WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          MSG: "Deploy ${{ inputs.tag }} lỗi (đã thử rollback): ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          [ -n "$WEBHOOK" ] || exit 0
+          jq -n --arg m "$MSG" '{text: $m, content: $m}' | curl -fsS -X POST -H 'Content-Type: application/json' -d @- "$WEBHOOK"

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="400" viewBox="0 0 1000 400">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fb923c"/><stop offset="1" stop-color="#be123c"/></linearGradient></defs>
+<rect width="1000" height="400" fill="url(#g)"/>
+<circle cx="880" cy="60" r="220" fill="#fff" opacity=".1"/>
+<circle cx="720" cy="400" r="180" fill="#fff" opacity=".08"/>
+<g font-family="Inter,'Segoe UI',Arial,sans-serif" fill="#fff" font-weight="700">
+<text x="70" y="200" font-size="60">Sách bán chạy</text>
+<text x="70" y="260" font-size="26" font-weight="400" opacity=".92">Top 30 ngày qua</text>
+</g>
+</svg>

@@ -1,181 +1,223 @@
-# Bookstore Backend (Node.js + Express + MySQL)
+# Bookora BE
 
-Mọi lệnh trong tài liệu này chạy trong thư mục `BE/`. Tổng quan dự án ở `../README.md`.
+API cho cửa hàng sách: bán online (COD + chuyển khoản SePay, giao hàng GHN), bán tại quầy (POS), kho, nhà cung cấp, khuyến mãi, đổi trả/hoàn tiền, báo cáo.
+
+Node ≥ 20.12 · Express 5 · MySQL 8.0.16+ · ESM (không TypeScript) · zod · JWT · pino. Mọi lệnh chạy trong thư mục `BE/`.
+
+## Mục lục
+
+1. [Chạy nhanh](#chạy-nhanh)
+2. [Cấu hình `.env`](#cấu-hình-env)
+3. [Kiến trúc](#kiến-trúc)
+4. [Luồng một request](#luồng-một-request)
+5. [Nhóm API](#nhóm-api)
+6. [Phân quyền](#phân-quyền)
+7. [Vòng đời đơn hàng](#vòng-đời-đơn-hàng)
+8. [Job nền](#job-nền)
+9. [Dịch vụ bên ngoài](#dịch-vụ-bên-ngoài)
+10. [Test](#test)
+11. [Quy ước code](#quy-ước-code)
+12. [Tài liệu khác](#tài-liệu-khác)
 
 ## Chạy nhanh
 
+Cần MySQL 8.0.16+ (không dùng MariaDB). Cách dựng DB: xem [`../db/README.md`](../db/README.md).
+
 ```bash
-# 1. DB (thư mục ../db): nạp lần lượt 01_schema đến 08_exception_ghn_cancelled
-for f in ../db/0*.sql; do mysql -uroot -p < $f; done
-
-# 2. Backend
-cp .env.example .env        # chỉnh DB_*, JWT_SECRET
+cp .env.example .env
 npm install
-npm run create-admin        # tạo quản trị viên đầu tiên (ADMIN_EMAIL / ADMIN_PASSWORD trong .env)
-npm run seed-demo           # (tùy chọn) 12 đầu sách + admin@demo.vn, kho@demo.vn, khach1..3@demo.vn (mật khẩu Demo12345)
-npm run dev                 # http://localhost:3000   (GET /health)
-npm run check               # eslint + prettier
-npm test                    # cần MySQL đã nạp schema + seed
+npm run dev
 ```
 
-## Giao diện cửa hàng mẫu
+| Lệnh | Việc |
+| --- | --- |
+| `npm run dev` / `npm start` | Chạy API (có/không watch), cổng `PORT` (mặc định 3000) |
+| `npm run setup` | Tạo `.env`, cài gói, dựng DB + dữ liệu mẫu bằng Docker |
+| `npm run db:up` / `db:migrate` | Dựng MySQL dev (cổng 3307) / áp migration (Docker + Flyway) |
+| `npm run db:test:up` | MySQL test riêng (cổng 3308, `bookstore_test`) |
+| `npm run create-admin` | Tạo tài khoản admin từ `ADMIN_EMAIL`, `ADMIN_PASSWORD` |
+| `npm run seed:demo` | Sinh đơn hàng, đánh giá mẫu qua API (`--orders=60`) |
+| `npm run openapi:export` | Ghi lại `openapi.json` |
+| `npm test` · `npm run test:unit` | Toàn bộ test · chỉ test hàm thuần (không cần DB) |
+| `npm run check` | Lint + kiểm tra format |
 
-Mở `http://localhost:3000/shop/` (cùng điều kiện bật với `/demo`). Một file `FE/shop/index.html`, không cần build: trang chủ và tìm kiếm, chi tiết sách, giỏ hàng, đăng nhập, thanh toán (COD / SePay QR / VNPay). Cần đã chạy `npm run seed-demo`; tài khoản `khach1@demo.vn` / `Demo12345`. Tỉnh/quận/phường cần danh mục GHN đã đồng bộ.
+Sau khi chạy: `GET /health` (kiểm tra DB), Swagger ở `/api/docs` (tắt ở production trừ khi `DOCS_ENABLED=1`).
+Tài khoản demo (khi nạp `db/demo`): `*@demo.vn`, mật khẩu `Demo12345`.
 
-## Trang demo khách hàng
+## Cấu hình `.env`
 
-Mở `http://localhost:3000/demo/` (chỉ bật khi không phải production hoặc `DOCS_ENABLED=1`). Là công cụ test, không phải giao diện thật; mọi lời gọi API hiện ở "Nhật ký gọi API" cuối trang. Phủ các luồng:
+`src/config.js` đọc biến môi trường và kiểm kiểu bằng zod khi khởi động; thiếu SePay/GHN/SMTP thì chỉ cảnh báo trong log.
 
-- Đăng nhập mật khẩu / Google / Facebook; đăng ký, xác thực email, quên + đặt lại mật khẩu, hồ sơ, đổi mật khẩu.
-- Tìm sách (danh mục, định dạng, nhà xuất bản, khoảng giá, sắp xếp, phân trang), chi tiết sách, đánh giá (xem, viết, sửa, xóa, báo cáo), yêu thích.
-- Giỏ hàng (khách vãng lai + gộp giỏ khi đăng nhập, sửa số lượng), sổ địa chỉ (thêm, sửa, mặc định, xác nhận, xóa).
-- Kiểm tra mã giảm giá, báo giá, đặt hàng COD / SePay (QR) / VNPay (tự chuyển sang trang VNPay, quay lại `/demo/`); SĐT nhận hàng và ghi chú đơn; xử lý `QUOTE_CHANGED` / hết hàng (hiện báo giá mới để khách xác nhận lại); nút gửi lại cùng `Idempotency-Key` để thấy `replayed: true`.
-- Danh sách đơn, chi tiết đơn (sách, tiền, vận đơn GHN), hủy đơn, tự làm mới trạng thái.
+| Nhóm | Biến chính |
+| --- | --- |
+| Server | `NODE_ENV`, `PORT`, `APP_URL`, `CORS_ORIGIN`, `TRUST_PROXY`, `LOG_LEVEL` |
+| DB | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_POOL` (mặc định 20) |
+| Bảo mật | `JWT_SECRET`, `DATA_ENC_KEY` (mã hóa số tài khoản hoàn tiền, khóa TOTP), `REQUIRE_STAFF_2FA`, `TURNSTILE_*` |
+| Thanh toán | `SEPAY_API_KEY`, `SEPAY_BANK`, `SEPAY_ACCOUNT_NO`, `SEPAY_ACCOUNT_NAME` |
+| Vận chuyển | `GHN_TOKEN`, `GHN_SHOP_ID`, `GHN_FROM_DISTRICT_ID`, `GHN_WEBHOOK_TOKEN`, `GHN_AUTO_CREATE`, `GHN_RETURN_TO_*` |
+| Email / SMS | `SMTP_*`, `MAIL_FROM`, `SMS_DRIVER`, `SPEEDSMS_*` (để trống thì in ra console) |
+| Đăng nhập xã hội | `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET` |
+| File | `STORAGE_DRIVER=local\|s3` |
 
-## Trang demo nhân viên / quản trị
+Production bắt buộc: `JWT_SECRET` và `DATA_ENC_KEY` mỗi biến ≥ 32 ký tự và khác nhau, `TRUST_PROXY` đặt rõ, `TURNSTILE_SECRET`. Chi tiết: [`docs/deploy.md`](docs/deploy.md), [`docs/features.md`](docs/features.md).
 
-Mở `http://localhost:3000/demo/staff.html` (cùng điều kiện bật như trang khách hàng). Đăng nhập `kho@demo.vn` (STAFF) hoặc `admin@demo.vn` (ADMIN) sau `npm run seed-demo`. Phủ các luồng:
+Ngoài `.env`, các quy tắc nghiệp vụ chỉnh được (hạn mức COD, ngưỡng freeship, phí thanh toán, thời hạn đánh giá…) nằm trong bảng `SystemParameter`, sửa qua `GET/PATCH /api/admin/parameters` (quyền `system.manage`), không cần deploy.
 
-- STAFF / ADMIN: tìm đơn (mã, SĐT, tên, mã vận đơn, trạng thái), chi tiết đơn, phiếu đóng gói, quét ISBN đóng gói, tạo / thử lại vận đơn GHN, xác nhận hàng hoàn về kho, hủy đơn kèm lý do; tồn kho (lọc dưới mức tối thiểu / hết hàng, nhật ký biến động, kiểm kê / hư hỏng).
-- ADMIN: danh sách hoàn tiền (đánh dấu đã chuyển khoản, hoàn qua VNPay), kiểm duyệt đánh giá (ẩn / hiện), khách hàng (chi tiết, khóa / mở khóa), báo cáo (tổng quan, doanh thu, bán chạy), tham số hệ thống.
+## Kiến trúc
 
-Chưa có demo cho phiếu nhập kho, nhà cung cấp, khuyến mãi / mã giảm giá, danh mục / tác giả / NXB, nhân viên và nhật ký thao tác (dùng `/api/docs`).
-
-Cần cấu hình thêm trong `.env`:
-
-| Chức năng      | Biến                                                                                                                                                                                                                                                                    |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Google         | `GOOGLE_CLIENT_ID`; thêm `http://localhost:3000` vào "Authorized JavaScript origins"                                                                                                                                                                                    |
-| Facebook       | `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET`; chạy `npm run migrate:facebook` (hoặc nạp `db/07_facebook_login.sql`) để có cột `Account.facebookId` và cho phép tài khoản chỉ đăng nhập bằng Facebook; loại ngoại lệ `GHN_CANCELLED` cần `db/08_exception_ghn_cancelled.sql` |
-| VNPay          | `VNPAY_TMN_CODE`, `VNPAY_SECRET`, `VNPAY_RETURN_URL=http://localhost:3000/demo/`; IPN cần URL công khai (ngrok / cloudflared)                                                                                                                                           |
-| Email xác thực | để trống `SMTP_*` thì email in ra console backend (`[mail:dev]`)                                                                                                                                                                                                        |
-
-## Cấu trúc
-
-```
+```text
 src/
-  config.js  db.js  app.js  server.js
-  middleware/   auth (JWT + bảng UserSession), validate (zod), sanitize (xss), rateLimit, error
-  utils/        errors, http (asyncHandler), schemas (zod dùng chung), pagination, format (vnd/ngày), security, text
-  services/     params (SystemParameter), audit (AuditLog), mailer (EmailOutbox + worker retry 1/5/15')
-  modules/
-    auth/       đăng ký, xác thực email, đăng nhập (khóa 5 lần/15'), quên/đặt lại MK, hồ sơ
-    catalog/    tìm kiếm/lọc/chi tiết, quản trị ấn bản (giá, trạng thái, lịch sử)
-    cart/       giỏ khách vãng lai (cookie) + thành viên, gộp giỏ khi đăng nhập
-    address/    sổ địa chỉ (tối đa 10, mặc định, xác nhận lại khi GHN đổi địa giới)
-    wishlist/   danh sách yêu thích
-    geo/        danh mục tỉnh/quận/phường GHN (đọc công khai + đồng bộ)
-    supplier/   nhà cung cấp (CRUD, ngừng hợp tác, đầu sách đã nhập)
-    order/      báo giá checkout (quote.service.js: tiền, phí GHN, COD), tạo/hủy/hết hạn đơn (order.service.js), tra cứu (order.query.js), email đơn (order.notify.js)
-    review/     đánh giá sách (review.service.js), bộ lọc nội dung (review.filter.js)
-    inventory/  phiếu nhập kho (voucher.service.js), phiếu đặt hàng NCC (purchaseOrder.service.js), chuẩn hóa dòng hàng (lines.js), tồn kho, kiểm kê, giá vốn (costing.js là hàm thuần); inventory.jobs.js: job kho
-  jobs/         outbox email, dọn tài khoản chưa xác thực / giỏ / phiên hết hạn, job kho (mỗi giờ)
+  server.js        listen + khởi động job + tắt êm
+  app.js           middleware chung, Swagger, /health
+  routes/index.js  mount router (thứ tự quan trọng, xem CLAUDE.md)
+  config.js        env → cấu hình
+  constants.js     enum dùng chung
+  db.js            pool MySQL: query, reportQuery, withTx, drain
+  middleware/      auth, validate, rateLimit, cache, error
+  lib/             hạ tầng dùng chung: logger, audit, params, mailer, storage, ghn, sepay…
+  utils/           errors, http, pagination, date, text, schemas…
+  jobs/index.js    toàn bộ job nền khai báo một chỗ
+  modules/<tên>/   theo nghiệp vụ, mỗi module có README.md
+  openapi/         sinh OpenAPI từ route + zod
+scripts/           create-admin, seed-demo, export-openapi
+test/              theo module, test/core xuyên module, test/unit hàm thuần
+docs/              tài liệu nghiệp vụ và vận hành
 ```
 
-## API (đợt 1)
+Mỗi module theo mẫu:
 
-| Method                | Đường dẫn                                                                                                                     | Ghi chú                                         |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| POST                  | /api/auth/register, /verify-email, /resend-verification, /login, /logout, /forgot-password, /reset-password, /change-password |                                                 |
-| GET/PATCH             | /api/auth/me                                                                                                                  | hồ sơ                                           |
-| GET                   | /api/books?q&categoryId&publisherId&format&minPrice&maxPrice&sort&page                                                        | sort: price_asc, price_desc, newest, bestseller |
-| GET                   | /api/books/:workId, /api/categories                                                                                           |                                                 |
-| GET/POST/PATCH/DELETE | /api/cart, /api/cart/items, /api/cart/items/:editionId                                                                        | không cần đăng nhập                             |
-| POST/PATCH            | /api/admin/editions, /api/admin/editions/:editionId                                                                           | ADMIN                                           |
+| File | Vai trò |
+| --- | --- |
+| `*.routes.js` | Khai báo route + schema zod, gọi service/query |
+| `*.query.js` | Chỉ đọc (list, get, search) |
+| `*.service.js` | Ghi, giao dịch (`withTx`), quy tắc nghiệp vụ |
+| `index.js` | Cổng duy nhất để module khác import |
 
-Lỗi trả dạng `{ "error": { "code", "message", "details?" } }`.
-Xác thực: header `Authorization: Bearer <token>`.
+Module khác chỉ import qua `../<module>/index.js`.
 
-## API (đợt 2: kho) — vai trò STAFF hoặc ADMIN
+## Luồng một request
 
-| Method           | Đường dẫn                                                           | Ghi chú                                                                                                                  |
-| ---------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| GET/POST         | /api/suppliers                                                      | tìm `q`, lọc `status`                                                                                                    |
-| GET/PATCH/DELETE | /api/suppliers/:supplierId                                          | DELETE: đã dùng thì chuyển INACTIVE; GET kèm danh sách đầu sách đã nhập                                                  |
-| POST             | /api/import-vouchers/preview                                        | xem trước (Excel/nhập tay): `{supplierId, lines:[{isbn\|editionId, quantity, unitCost}]}` → `valid` + `errors` từng dòng |
-| GET/POST         | /api/import-vouchers                                                | tạo phiếu nháp (`purchaseOrderId` tùy chọn)                                                                              |
-| GET/PATCH        | /api/import-vouchers/:voucherId                                     | PATCH: chỉ phiếu nháp, thay toàn bộ dòng                                                                                 |
-| POST             | /api/import-vouchers/:voucherId/confirm                             | `{lines:[{detailId, receivedQty, isbn?}]}` (bỏ trống = nhận đúng như phiếu)                                              |
-| POST             | /api/import-vouchers/:voucherId/cancel                              | chỉ phiếu nháp                                                                                                           |
-| POST             | /api/import-vouchers/:voucherId/cost-adjustments                    | **ADMIN**: điều chỉnh giá nhập, tính lại giá vốn                                                                         |
-| GET/POST         | /api/purchase-orders, GET /lookup?isbn=, GET /:id, POST /:id/cancel | phiếu đặt hàng NCC (tự động hoặc tạo tay)                                                                                |
-| GET              | /api/inventory?q&filter=below_min\|out_of_stock&page                | tồn thực tế / đã giữ / khả dụng / tối thiểu                                                                              |
-| GET              | /api/inventory/:editionId, /:editionId/movements                    | nhật ký biến động                                                                                                        |
-| PATCH            | /api/inventory/:editionId/settings                                  | ghi đè tồn tối thiểu, số lượng đặt lại, NCC mặc định; `resetToAuto`                                                      |
-| POST             | /api/inventory/adjustments                                          | kiểm kê/hư hỏng theo ISBN, trả phiếu chênh lệch                                                                          |
-| POST             | /api/inventory/:editionId/inspections                               | kiểm hàng chờ kiểm                                                                                                       |
+`pino-http` (gắn `x-request-id`) → `helmet` → `compression` → `cors` → `json` (giữ `rawBody` cho `/api/webhooks`) → router → `rateLimit` / `auth` / `requirePerm` / `validate(zod)` → handler → `errorHandler`.
 
-Test: dùng `npm run test:fresh` (dựng lại DB `bookstore_test` rồi chạy toàn bộ test, cần MySQL; không đụng DB đang dùng); `costing.test.js` là test đơn vị không cần DB.
+Lỗi nghiệp vụ ném từ `utils/errors` với mã (`code`) ổn định để FE xử lý. Express 5 tự bắt lỗi trong handler async.
 
-## API (đợt 3: địa chỉ, GHN, yêu thích)
+## Nhóm API
 
-Nạp thêm `db/03_ghn_catalog.sql` nếu DB đã tạo trước đó (DB mới qua docker compose tự nạp). Đặt `GHN_TOKEN` trong `.env` rồi gọi `POST /api/admin/geo/sync` để lấy danh mục.
+| Tiền tố | Ai dùng | Nội dung |
+| --- | --- | --- |
+| `/api/auth`, `/api/addresses`, `/api/notifications`, `/api/follows` | Khách | Tài khoản, địa chỉ, thông báo, theo dõi tác giả/bộ sách |
+| `/api/books`, `/api/categories`, `/api/bundles`, `/api/promotions`, `/api/content` | Công khai | Danh mục, tìm kiếm, khuyến mãi, CMS |
+| `/api/cart`, `/api/checkout`, `/api/orders`, `/api/guest` | Khách / vãng lai | Giỏ, báo giá, đặt và theo dõi đơn |
+| `/api/returns`, `/api/refunds`, `/api/preorders`, `/api/support` | Khách | Đổi trả, hoàn tiền, đặt trước, liên hệ |
+| `/api/staff/*` | Nhân viên | POS, xử lý đơn, đóng gói, đổi trả, CSKH, báo giá |
+| `/api/suppliers`, `/api/import-vouchers`, `/api/purchase-orders`, `/api/inventory`, `/api/stock-issues`, `/api/stocktakes`, `/api/locations`, `/api/lots` | Nhân viên kho | Nhà cung cấp và kho |
+| `/api/admin/*` | Admin / nhân viên có quyền | Danh mục, tài khoản, báo cáo, khuyến mãi, hoàn tiền, đối soát, tham số hệ thống |
+| `/api/webhooks/*` | Dịch vụ ngoài | SePay, GHN |
 
-| Method          | Đường dẫn                                                                          | Ghi chú                                                         |
-| --------------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| GET             | /api/geo/provinces, /api/geo/provinces/:id/districts, /api/geo/districts/:id/wards | công khai                                                       |
-| POST/GET        | /api/admin/geo/sync, /api/admin/geo/status                                         | ADMIN; đồng bộ chạy nền (202)                                   |
-| GET/POST        | /api/addresses                                                                     | khách hàng; gửi `ghnProvinceId`, `ghnDistrictId`, `ghnWardCode` |
-| PATCH/DELETE    | /api/addresses/:addressId                                                          | đổi khu vực phải gửi đủ cả ba mã                                |
-| POST            | /api/addresses/:addressId/default, /confirm                                        | đặt mặc định / xác nhận lại khi `needsConfirm`                  |
-| GET/POST/DELETE | /api/wishlist, /api/wishlist/:editionId                                            | khách hàng                                                      |
+Danh sách đầy đủ và schema: Swagger `/api/docs` hoặc `openapi.json`.
 
-## API (đợt 4: khuyến mãi, mã giảm giá)
+### Module
 
-Nạp thêm `db/04_promotion_price_source.sql` nếu DB đã tạo trước đó (DB mới qua docker compose tự nạp). Quản trị: **ADMIN**.
+| Module | Phạm vi |
+| --- | --- |
+| `auth` | Đăng ký/đăng nhập, Google/Facebook, 2FA, khách vãng lai, đồng ý, xuất/xóa dữ liệu |
+| `catalog` | Tìm/lọc/chi tiết sách, gợi ý, quản trị ấn bản, tra ISBN, tác giả/NXB/series |
+| `cart`, `address`, `geo` | Giỏ hàng, sổ địa chỉ, tỉnh/quận/phường GHN |
+| `order`, `payment`, `shipment` | Đặt hàng, SePay, vận đơn GHN |
+| `returns`, `refund`, `exception`, `reconcile` | Đổi trả, hoàn tiền, ngoại lệ, đối soát SePay/COD |
+| `pos` | Bán tại quầy, ca, chia nhiều phương thức |
+| `inventory`, `supplier` | Phiếu nhập, đặt hàng NCC, trả NCC, xuất kho, vị trí, lô, kiểm kê, công nợ |
+| `promotion`, `discount`, `bundle`, `gift`, `customergroup`, `quotation` | Khuyến mãi, mã giảm giá, combo, quà tặng, giá theo nhóm, báo giá sỉ |
+| `review`, `preorder`, `follow`, `notification`, `support`, `content` | Đánh giá, đặt trước, theo dõi, thông báo, CSKH, CMS |
+| `admin` | Tài khoản, phân quyền, báo cáo, kế toán, tham số, việc cần làm |
 
-| Method           | Đường dẫn                          | Ghi chú                                                                                                                                                              |
-| ---------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET/POST         | /api/admin/promotions              | lọc `q`, `phase` (SCHEDULED/RUNNING/ENDED/PAUSED); tạo: `scopeType` EDITION/CATEGORY/PUBLISHER/ISBN_LIST + `targets` (id hoặc ISBN-13), `discountType` PERCENT/FIXED |
-| GET/PATCH/DELETE | /api/admin/promotions/:promotionId | PATCH: `status` ACTIVE/INACTIVE, thay `targets`, gia hạn `endAt`; DELETE: chưa bắt đầu thì xóa, đã chạy thì dừng                                                     |
-| GET/POST         | /api/admin/discount-codes          | lọc `q`, `phase` (… USED_UP); `categoryIds` bỏ trống = toàn bộ sách                                                                                                  |
-| GET/PATCH/DELETE | /api/admin/discount-codes/:id      | không đổi được chuỗi mã; DELETE: đã có đơn dùng thì chuyển INACTIVE                                                                                                  |
-| POST             | /api/discount-codes/validate       | khách hàng: `{code}` → mức giảm theo giỏ hàng hiện tại (chưa trừ lượt)                                                                                               |
+Nghiệp vụ chi tiết, endpoint và file chính của từng module: `src/modules/<tên>/README.md`.
 
-Mã lỗi 422 đáng chú ý: `PROMO_BELOW_COST` (kèm danh sách ấn bản; gửi lại với `allowBelowCost: true` + `belowCostReason`), `CODE_MIN_ORDER`, `CODE_USED_UP`, `CODE_CUSTOMER_LIMIT`, `CODE_NOT_APPLICABLE`…
+## Phân quyền
 
-Module đặt hàng sau này dùng trong `discount.service.js`: `claimDiscountCode` (trước khi INSERT Orders) → `recordDiscountUsage` (sau khi INSERT Orders) → `releaseDiscountCode` (hủy / hết hạn / hoàn về / trả hàng; chỉ trả lượt đúng một lần).
+- `Account.role`: `CUSTOMER`, `STAFF`, `ADMIN`. Nhân viên có thêm vai trò công việc (`Staff.jobRole`) và quyền cấp riêng (`StaffPermission` GRANT/DENY). ADMIN luôn đủ quyền.
+- Route bảo vệ bằng `requirePerm('x.y')`. Quyền đọc từ DB mỗi request, không nhúng vào JWT.
+- Một số quyền chỉ ADMIN (`staff.manage`, `account.lock`, `system.manage`, `audit.read`, `pos.report`).
+- `REQUIRE_STAFF_2FA=1` buộc nhân viên bật 2FA.
+- Mọi thao tác nhạy cảm ghi `AuditLog`; bảng này không sửa/xóa được (trigger DB).
 
-## API (đợt 5: checkout và đặt hàng)
+## Vòng đời đơn hàng
 
-Đặt `GHN_TOKEN` và `GHN_SHOP_ID` trong `.env` (phí vận chuyển lấy từ GHN; thiếu cấu hình hoặc GHN lỗi thì không báo giá/đặt hàng được).
+Đơn có ba trạng thái độc lập:
 
-| Method | Đường dẫn                                                    | Ghi chú                                                                                                                                                                                                                                                                           |
-| ------ | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| POST   | /api/checkout/quote                                          | khách hàng: `{addressId, phone?, discountCode?}` → tiền hàng, giảm giá, phí ship (miễn phí từ 300.000 đ sau giảm), tổng, `paymentMethods` (COD kèm lý do nếu không dùng được). Chưa giữ hàng, chưa trừ lượt mã                                                                    |
-| POST   | /api/orders                                                  | khách hàng: header **`Idempotency-Key`** + `{addressId, paymentMethod: COD\|SEPAY\|VNPAY, expectedTotal, phone?, discountCode?, note?}` → 201 (đơn mới) hoặc 200 `replayed: true` (gửi lại cùng khóa). COD => `CONFIRMED`; SePay/VNPay => `PENDING_PAYMENT` có `paymentExpiresAt` |
-| GET    | /api/orders?status&page, /api/orders/:orderId                | chỉ đơn của chính khách                                                                                                                                                                                                                                                           |
-| POST   | /api/orders/:orderId/cancel                                  | khách: `{reason?}`; chỉ khi GHN chưa lấy hàng                                                                                                                                                                                                                                     |
-| GET    | /api/staff/orders?q&status&paymentStatus&shippingStatus&page | STAFF/ADMIN; `q` khớp mã đơn, SĐT, tên người nhận/khách (không dấu), mã vận đơn                                                                                                                                                                                                   |
-| GET    | /api/staff/orders/:orderId, /:orderId/packing-slip           | chi tiết kèm khách; dữ liệu phiếu đóng gói                                                                                                                                                                                                                                        |
-| POST   | /api/staff/orders/:orderId/cancel                            | STAFF/ADMIN: `{reason}` bắt buộc, ghi lịch sử thao tác                                                                                                                                                                                                                            |
+| Trạng thái | Giá trị |
+| --- | --- |
+| `orderStatus` | `PENDING_PAYMENT` → `CONFIRMED` → `PACKING` → `COMPLETED`; nhánh `CANCELLED`, `EXPIRED`, `RETURNED`, `RETURNED_TO_WAREHOUSE` |
+| `paymentStatus` | `UNPAID`, `PAID`, `COD_COLLECTED`, `FAILED`, `EXPIRED`, `REFUND_PENDING`, `REFUNDED` |
+| `shippingStatus` | `NOT_CREATED`, `WAITING_PICKUP`, `DELIVERING`, `DELIVERED`, `FAILED`, `RETURNING`, `RETURNED`, `CANCELLED`, `LOST`, `DAMAGED` |
 
-Mã lỗi đáng chú ý: `409 QUOTE_CHANGED` (giá/phí/giỏ đổi giữa lúc xem và lúc đặt; kèm `details.quote` mới để khách xác nhận lại), `409 CART_NOT_PURCHASABLE` (kèm dòng lỗi), `409 INSUFFICIENT_STOCK`, `422 COD_OVER_LIMIT`, `422 COD_DISABLED`, `422 ADDRESS_NEEDS_CONFIRM`, `409 ORDER_NOT_CANCELLABLE`, `409 ORDER_ALREADY_SHIPPED`, `502/503/504 GHN_*`.
+Phương thức thanh toán: `COD`, `SEPAY` (chuyển khoản QR, đơn hết hạn thanh toán sẽ tự `EXPIRED` và hoàn kho).
+Tồn kho: đặt đơn thì giữ chỗ (`qtyReserved`), trừ tồn thật (`qtyOnHand`) khi hàng được xuất đi (giao cho vận chuyển hoặc khách nhận tại quầy); hủy/hết hạn thì nhả giữ chỗ và hoàn kho đúng một lần (`stockRestoredAt`).
+Tiền là số nguyên đồng (`DECIMAL(18,0)`); giảm giá của đơn được chia xuống từng dòng (`OrderItem.discountAllocated`) để hoàn tiền từng phần chính xác.
 
-Dùng ở các module sau (`order.service.js`): `restoreReservation(conn, orderId)` trả hàng giữ đúng một lần (chỉ khi hàng chưa giao GHN); `cancelOrder`; job `expireUnpaidOrders` (chạy mỗi phút trong `jobs/index.js`).
+Quy ước báo cáo khi có trả hàng: xem [`docs/business-decisions.md`](docs/business-decisions.md).
 
-## API (đợt 6: thanh toán SePay, vận đơn GHN, hoàn tiền, quản trị)
+## Job nền
 
-Tài liệu đầy đủ, luôn khớp code: **`/api/docs`** (Swagger UI) và `/api/openapi.json`.
+Khai báo trong `src/jobs/index.js` dạng `[tên, chu kỳ, hàm, bật?]`. Mỗi job lấy khóa `GET_LOCK` theo tên nên chạy nhiều instance vẫn an toàn.
 
-| Method         | Đường dẫn                                                    | Ghi chú                                                                                             |
-| -------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| GET            | /api/orders/:orderId/payment                                 | khách: QR chuyển khoản SePay cho đơn chờ thanh toán                                                 |
-| POST           | /api/webhooks/sepay                                          | `Authorization: Apikey <SEPAY_API_KEY>`; trả `{success:true}`, xử lý đúng một lần theo mã giao dịch |
-| POST           | /api/webhooks/ghn?token=                                     | `GHN_WEBHOOK_TOKEN`; không lùi trạng thái                                                           |
-| POST           | /api/staff/orders/:id/packing, /shipment, /returned-received | quét ISBN đóng gói; tạo/thử lại vận đơn; kho xác nhận hàng hoàn về                                  |
-| GET/POST       | /api/admin/refunds, /api/admin/refunds/:id/complete          | ADMIN: danh sách khoản hoàn, đánh dấu đã chuyển khoản                                               |
-| GET            | /api/admin/customers[/:id]                                   | tìm khách, xem địa chỉ + đơn                                                                        |
-| POST           | /api/admin/accounts/:id/lock, /unlock                        | khóa kèm lý do, hủy phiên; chặn admin cuối cùng                                                     |
-| GET/POST/PATCH | /api/admin/staff[/:id], POST /api/auth/set-password          | tạo nhân viên + link đặt mật khẩu                                                                   |
-| CRUD           | /api/admin/categories, authors, publishers, series           | xóa khi không còn dùng                                                                              |
-| PATCH/POST     | /api/admin/editions/:id/details, /cover                      | sửa thông tin sách; upload bìa (multipart `cover`)                                                  |
-| GET/PATCH      | /api/admin/parameters[/:key], GET /api/admin/audit-logs      | tham số hệ thống, lịch sử thao tác                                                                  |
-| GET            | /api/admin/reports/revenue, best-sellers, overview           | báo cáo cơ bản                                                                                      |
-| GET            | /api/books/:workId/reviews?rating&page                       | công khai: điểm trung bình, phân bố sao, danh sách                                                  |
-| GET/POST       | /api/reviews/mine, /api/reviews                              | khách: đánh giá của tôi / tạo (cần đã nhận hàng, trong 90 ngày)                                     |
-| PATCH/DELETE   | /api/reviews/:id                                             | khách: sửa/xóa đánh giá của mình                                                                    |
-| POST           | /api/reviews/:id/report                                      | báo cáo; đủ 3 tài khoản thì tự ẩn                                                                   |
-| GET/POST       | /api/admin/reviews, /:id/hide, /:id/show                     | ADMIN: kiểm duyệt                                                                                   |
+| Nhóm | Job (chu kỳ) |
+| --- | --- |
+| Thông báo | `outbox` gửi email (15 giây) |
+| Đơn hàng | `expire-orders` (1 phút), `pickup-expire` (1 giờ), `review-remind`, `abandoned-cart-remind` (10 phút) |
+| Vận chuyển (cần `GHN_TOKEN`) | `shipments-sync` (5 phút), `shipments-retry` (1 phút), `ghn-catalog` (1 ngày) |
+| Đổi trả | `returns-expire`, `returned-flag` (1 giờ), `return-pickups-retry` (1 phút) |
+| Khuyến mãi | `promotions`, `discount-expire` (1 phút), `birthday-codes` (1 giờ) |
+| Kho / NCC | `inventory` (1 giờ), `supplier-debt-remind` (1 giờ), `preorder-notify` (10 phút) |
+| Số liệu | `edition-sold` làm mới số bán 90/365 ngày (5 phút), `reconcile-daily` |
+| Dọn dẹp / rủi ro | `cleanup-*` (1 giờ), `risk-review`, `ticket-overdue`, `exception-autoclose`, `follow-new-editions` |
 
-Job mới: `shipments-retry` (1 phút), `shipments-sync` (5 phút), `returned-auto` (1 giờ). Thư viện: multer, sharp, xss, swagger-ui-express, zod-to-json-schema.
+Quy tắc tự động có công tắc trong `SystemParameter` và ghi `AuditLog` (`auditSystem`).
+
+## Dịch vụ bên ngoài
+
+| Dịch vụ | Dùng cho | Điểm vào |
+| --- | --- | --- |
+| SePay | QR chuyển khoản, nhận tiền | Webhook `/api/webhooks/sepay`, `lib/sepay.js` |
+| GHN | Tạo vận đơn, theo dõi, danh mục địa chỉ | Webhook `/api/webhooks/ghn` (header `X-Webhook-Token`), `lib/ghn.js` |
+| SMTP | Email giao dịch (qua bảng `EmailOutbox`) | `lib/mailer.js` |
+| SpeedSMS | OTP khách vãng lai | `lib/sms.js` |
+| Cloudflare Turnstile | Chống bot | `lib/turnstile.js` |
+| Google Books / Open Library | Tra cứu ISBN | `catalog/isbn.lookup.js` |
+| S3 / R2 / MinIO | Lưu file (`STORAGE_DRIVER=s3`) | `lib/storage.js` |
+
+Mọi lần gọi ra ngoài ghi `IntegrationLog`. Khi thiếu cấu hình ở dev, email/SMS in ra console, GHN bị tắt.
+
+## Test
+
+- Dùng `node --test`, chạy nối tiếp (`--test-concurrency=1`) vì dùng chung một DB.
+- `test/env.js` ép DB có tên kết thúc bằng `_test`; test sẽ ghi và xóa dữ liệu nên không bao giờ trỏ vào DB thật.
+- `test/helpers.js` dựng app, server và giả lập GHN/SePay.
+- Cấu trúc: `test/<module>/` khớp `modules/<module>`, `test/core/` xuyên module, `test/unit/` hàm thuần.
+
+```bash
+npm run db:test:up
+npm test
+npm run test:one -- test/inventory/lot.test.js
+```
+
+## Quy ước code
+
+- Không viết comment trong code; lý do nghiệp vụ nằm ở `docs/`.
+- Dùng hằng số trong `constants.js` thay cho chuỗi literal trong JS.
+- Đọc ở `*.query.js`, ghi ở `*.service.js`; module khác chỉ import qua `index.js`.
+- Log bằng `logger` (pino), không dùng `console.*` trong `src/`.
+- Đổi route hoặc schema thì chạy `npm run openapi:export` và commit `openapi.json`.
+- Đổi schema DB chỉ bằng migration mới (xem `../db/README.md`).
+
+## Tài liệu khác
+
+| File | Nội dung |
+| --- | --- |
+| [`CLAUDE.md`](CLAUDE.md) | Quy ước chi tiết cho người và agent sửa code (thứ tự mount, phân quyền, test) |
+| [`docs/features.md`](docs/features.md) | Biến `.env` theo tính năng, luồng chi tiết |
+| [`docs/business-decisions.md`](docs/business-decisions.md) | Nghiệp vụ giữ/bỏ, quy ước báo cáo |
+| [`docs/deploy.md`](docs/deploy.md) | Triển khai, CD, bảo mật cấu hình |
+| [`docs/fe-guide.md`](docs/fe-guide.md) | Hướng dẫn cho FE gọi API |
+| [`docs/glossary.md`](docs/glossary.md) | Thuật ngữ |
+| [`docs/code-notes.md`](docs/code-notes.md) | Giả định nghiệp vụ theo từng file nguồn |

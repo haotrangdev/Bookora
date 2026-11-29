@@ -1,55 +1,11 @@
-import { pool, query, withTx } from '../../db.js';
+import { query, withTx } from '../../db.js';
 import { uuid } from '../../utils/security.js';
-import { getInt } from '../../services/params.js';
+import { getInt } from '../../lib/params.js';
 import { conflict, notFound, unprocessable } from '../../utils/errors.js';
-
-/** owner = { customerId } hoặc { sessionId } */
-const ownerWhere = (o) => (o.customerId ? ['ci.customerId = ?', o.customerId] : ['ci.sessionId = ?', o.sessionId]);
-
-/** Xem giỏ: báo từng dòng đổi giá / hết hàng / ngừng bán; dòng lỗi không làm hỏng dòng khác. */
-export async function getCart(owner, conn = pool) {
-  const [cond, val] = ownerWhere(owner);
-  const rows = await query(
-    `SELECT ci.editionId, ci.quantity, ci.priceAtAdd, e.isbn, e.format, e.listPrice, e.salePrice, e.businessStatus,
-            COALESCE(e.coverImageUrl, '/uploads/covers/default.webp') AS coverImageUrl, w.workId, w.title, COALESCE(i.qtyAvailable, 0) AS qtyAvailable
-       FROM CartItem ci
-       JOIN Edition e ON e.editionId = ci.editionId
-       JOIN Work w ON w.workId = e.workId
-       LEFT JOIN Inventory i ON i.editionId = e.editionId
-      WHERE ${cond} ORDER BY ci.addedAt`,
-    [val],
-    conn,
-  );
-
-  let subtotal = 0;
-  const items = rows.map((r) => {
-    const price = r.salePrice ?? r.listPrice;
-    const issues = [];
-    if (r.businessStatus !== 'ON_SALE') issues.push({ code: 'UNAVAILABLE', message: 'Sách không còn bán' });
-    else if (r.qtyAvailable <= 0) issues.push({ code: 'OUT_OF_STOCK', message: 'Sách đã hết hàng' });
-    else if (r.quantity > r.qtyAvailable) issues.push({ code: 'INSUFFICIENT_STOCK', message: `Chỉ còn ${r.qtyAvailable} cuốn`, available: r.qtyAvailable });
-    if (r.priceAtAdd != null && r.priceAtAdd !== price)
-      issues.push({ code: 'PRICE_CHANGED', message: 'Giá đã thay đổi', oldPrice: r.priceAtAdd, newPrice: price });
-    const purchasable = !issues.some((x) => ['UNAVAILABLE', 'OUT_OF_STOCK', 'INSUFFICIENT_STOCK'].includes(x.code));
-    const lineTotal = price * r.quantity;
-    if (purchasable) subtotal += lineTotal;
-    return {
-      editionId: r.editionId,
-      workId: r.workId,
-      title: r.title,
-      isbn: r.isbn,
-      format: r.format,
-      coverImageUrl: r.coverImageUrl,
-      quantity: r.quantity,
-      unitPrice: price,
-      listPrice: r.listPrice,
-      lineTotal,
-      purchasable,
-      issues,
-    };
-  });
-  return { items, subtotal, itemCount: items.reduce((s, i) => s + i.quantity, 0) };
-}
+import { getCart, ownerWhere } from './cart.query.js';
+import { BUSINESS_STATUS } from '../../constants.js';
+import { getBundle } from '../bundle/index.js';
+import { AVAILABLE_SQL } from '../../utils/sql.js';
 
 async function loadEdition(conn, editionId) {
   const [e] = await query(
@@ -58,7 +14,7 @@ async function loadEdition(conn, editionId) {
     [editionId],
     conn,
   );
-  if (!e || e.businessStatus !== 'ON_SALE') throw notFound('Ấn bản không còn được bán', 'EDITION_NOT_AVAILABLE');
+  if (!e || e.businessStatus !== BUSINESS_STATUS.ON_SALE) throw notFound('Ấn bản không còn được bán', 'EDITION_NOT_AVAILABLE');
   return e;
 }
 
@@ -67,13 +23,12 @@ const lockOwner = (conn, o) => o.customerId && query('SELECT 1 FROM Customer WHE
 async function setQuantity(conn, owner, edition, quantity) {
   await query(
     `INSERT INTO CartItem (cartItemId, customerId, sessionId, editionId, quantity, priceAtAdd) VALUES (?,?,?,?,?,?)
-     ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), priceAtAdd = VALUES(priceAtAdd)`,
+     ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), priceAtAdd = VALUES(priceAtAdd), remindedAt = NULL`,
     [uuid(), owner.customerId ?? null, owner.customerId ? null : owner.sessionId, edition.editionId, quantity, edition.salePrice ?? edition.listPrice],
     conn,
   );
 }
 
-/** Thêm ấn bản: thêm lại cùng ấn bản thì cộng dồn; kiểm tra ≤ tối đa/dòng và ≤ khả dụng. */
 export async function addItem(owner, editionId, qty) {
   const max = await getInt('CART_MAX_QTY_PER_LINE');
   await withTx(async (conn) => {
@@ -90,7 +45,13 @@ export async function addItem(owner, editionId, qty) {
   return getCart(owner);
 }
 
-/** Đổi số lượng; vượt giới hạn thì báo lỗi và giữ số lượng hợp lệ gần nhất. */
+export async function addBundle(owner, bundleId, sets) {
+  const b = await getBundle(bundleId);
+  if (!b.inStock || sets > b.maxSets) throw conflict(`Combo chỉ còn ${b.maxSets} bộ`, 'INSUFFICIENT_STOCK', { available: b.maxSets });
+  for (const i of b.items) await addItem(owner, i.editionId, i.quantity * sets);
+  return getCart(owner);
+}
+
 export async function updateItem(owner, editionId, qty) {
   const max = await getInt('CART_MAX_QTY_PER_LINE');
   await withTx(async (conn) => {
@@ -112,7 +73,35 @@ export async function removeItem(owner, editionId) {
   return getCart(owner);
 }
 
-/** Đăng nhập: gộp giỏ khách vãng lai vào giỏ tài khoản (trùng thì cộng dồn, vẫn bị giới hạn/dòng). */
+export async function reorder(customerId, orderId) {
+  const items = await query(
+    `SELECT oi.editionId, oi.quantity, w.title FROM OrderItem oi JOIN Orders o ON o.orderId = oi.orderId
+       JOIN Edition e ON e.editionId = oi.editionId JOIN Work w ON w.workId = e.workId
+      WHERE oi.orderId = ? AND o.customerId = ?`,
+    [orderId, customerId],
+  );
+  if (!items.length) throw notFound('Không tìm thấy đơn hàng hoặc đơn không có sách giấy', 'ORDER_NOT_FOUND');
+  const max = await getInt('CART_MAX_QTY_PER_LINE');
+  const added = [];
+  const skipped = [];
+  for (const i of items) {
+    const [stock] = await query(
+      `SELECT e.businessStatus, ${AVAILABLE_SQL} AS available FROM Edition e LEFT JOIN Inventory i ON i.editionId = e.editionId WHERE e.editionId = ?`,
+      [i.editionId],
+    );
+    const [inCart] = await query('SELECT quantity FROM CartItem WHERE customerId = ? AND editionId = ?', [customerId, i.editionId]);
+    const room = Math.min(max - (inCart?.quantity ?? 0), stock.available - (inCart?.quantity ?? 0));
+    const qty = Math.min(i.quantity, room);
+    if (stock.businessStatus !== BUSINESS_STATUS.ON_SALE || qty <= 0) {
+      skipped.push({ editionId: i.editionId, title: i.title, reason: stock.businessStatus !== BUSINESS_STATUS.ON_SALE ? 'UNAVAILABLE' : 'OUT_OF_STOCK' });
+      continue;
+    }
+    await addItem({ customerId }, i.editionId, qty);
+    added.push({ editionId: i.editionId, title: i.title, quantity: qty, requested: i.quantity });
+  }
+  return { added, skipped, cart: await getCart({ customerId }) };
+}
+
 export async function mergeGuestCart(conn, sessionId, customerId) {
   if (!sessionId || !customerId) return;
   const max = await getInt('CART_MAX_QTY_PER_LINE');

@@ -1,23 +1,24 @@
 import { query, withTx } from '../../db.js';
+import { soldSubquery } from './sold.sql.js';
 import { uuid } from '../../utils/security.js';
-import { audit } from '../../services/audit.js';
-import { getInt } from '../../services/params.js';
-import { enqueueEmail } from '../../services/mailer.js';
+import { audit } from '../../lib/audit.js';
+import { getInt, isOn } from '../../lib/params.js';
+import { enqueueEmail } from '../../lib/mailer.js';
 import { computeStockLevels } from './costing.js';
-import { newCode, ymdVN } from './lines.js';
+import { datedCode } from '../../utils/security.js';
+import { ymdVN } from '../../utils/date.js';
+import { logger } from '../../lib/logger.js';
+import { draftVouchersOfPo } from './purchaseOrder.query.js';
 
-/**
- * Tính lại tồn tối thiểu, số lượng đặt lại, nhà cung cấp mặc định từ doanh số (nhật ký SALE) và thời gian giao.
- * Cột nào đã bị ghi đè (…Overridden) thì giữ nguyên - điều kiện nằm ngay trong câu UPDATE nên không ghi đè nhầm khi chạy song song.
- */
 export async function recomputeStockLevels({ editionId, conn } = {}) {
   const days = await getInt('SALES_AVG_DAYS');
   const safetyStock = await getInt('SAFETY_STOCK_DEFAULT');
+  const floor = Math.max(0, await getInt('MIN_STOCK_FLOOR'));
+  const cap = Math.max(0, await getInt('MIN_STOCK_CAP'));
   const leadMap = new Map((await query('SELECT supplierId, leadTimeDays FROM Supplier', [], conn)).map((s) => [s.supplierId, s.leadTimeDays]));
   const rows = await query(
     `SELECT i.editionId, i.defaultSupplierId, i.supplierOverridden,
-            (SELECT COALESCE(-SUM(sm.quantity), 0) FROM StockMovement sm
-              WHERE sm.editionId = i.editionId AND sm.movementType = 'SALE' AND sm.createdAt >= NOW() - INTERVAL ? DAY) AS sold,
+            ${soldSubquery('i.editionId', '?')} AS sold,
             (SELECT v.supplierId FROM ImportVoucher v
                JOIN ImportVoucherDetail d ON d.voucherId = v.voucherId
                JOIN Supplier s ON s.supplierId = v.supplierId
@@ -31,7 +32,7 @@ export async function recomputeStockLevels({ editionId, conn } = {}) {
   for (const r of rows) {
     const supplierId = r.supplierOverridden ? r.defaultSupplierId : (r.lastSupplierId ?? r.defaultSupplierId);
     const leadTimeDays = leadMap.get(supplierId) ?? 7;
-    const { minStockLevel, reorderQty } = computeStockLevels({ sold: Number(r.sold), days, leadTimeDays, safetyStock, horizonDays: days });
+    const { minStockLevel, reorderQty } = computeStockLevels({ sold: Number(r.sold), days, leadTimeDays, safetyStock, horizonDays: days, floor, cap });
     await query(
       `UPDATE Inventory SET minStockLevel = IF(minStockOverridden, minStockLevel, ?),
                             reorderQty = IF(reorderOverridden, reorderQty, ?),
@@ -44,7 +45,29 @@ export async function recomputeStockLevels({ editionId, conn } = {}) {
   return rows.length;
 }
 
-/** Tự tạo phiếu đặt hàng (gộp theo nhà cung cấp mặc định) cho ấn bản có khả dụng < tồn tối thiểu và chưa có phiếu đang chờ nhận. */
+export function renderPurchaseOrderEmail({ poCode, supplierName, lines }) {
+  const rows = lines.map((l, i) => `${i + 1}. ${l.title} - ISBN ${l.isbn} - SL: ${l.qty}`).join('\n');
+  const total = lines.reduce((s, l) => s + l.qty, 0);
+  return `Kính gửi ${supplierName},\n\nCửa hàng gửi đơn đặt hàng ${poCode} (${lines.length} đầu sách, tổng ${total} cuốn):\n\n${rows}\n\nVui lòng xác nhận khả năng cung ứng và thời gian giao. Xin cảm ơn.`;
+}
+
+async function queuePurchaseOrderEmail(conn, { purchaseOrderId, poCode, supplierId, lines }) {
+  const [sup] = await query('SELECT name, email FROM Supplier WHERE supplierId = ?', [supplierId], conn);
+  if (!sup?.email) return;
+  const info = await query(
+    `SELECT e.editionId, e.isbn, w.title FROM Edition e JOIN Work w ON w.workId = e.workId WHERE e.editionId IN (?)`,
+    [lines.map((l) => l.editionId)],
+    conn,
+  );
+  const byId = new Map(info.map((r) => [r.editionId, r]));
+  const body = renderPurchaseOrderEmail({
+    poCode,
+    supplierName: sup.name,
+    lines: lines.map((l) => ({ title: byId.get(l.editionId)?.title ?? '', isbn: byId.get(l.editionId)?.isbn ?? '', qty: l.qty })),
+  });
+  await enqueueEmail(conn, { dedupeKey: `po:${purchaseOrderId}`, to: sup.email, subject: `Đơn đặt hàng ${poCode}`, body });
+}
+
 export async function createAutoPurchaseOrders() {
   const stillNeeded = `NOT EXISTS (SELECT 1 FROM PurchaseOrderDetail d JOIN PurchaseOrder po ON po.purchaseOrderId = d.purchaseOrderId
                          WHERE d.editionId = ? AND po.status IN ('OPEN','PARTIALLY_RECEIVED') AND d.qtyReceived < d.qtyOrdered)`;
@@ -59,20 +82,35 @@ export async function createAutoPurchaseOrders() {
   const bySupplier = new Map();
   for (const c of cands) bySupplier.set(c.supplierId, [...(bySupplier.get(c.supplierId) || []), c.editionId]);
 
+  const emailOn = await isOn('PO_AUTO_EMAIL');
+  const maxValue = await getInt('PO_AUTO_MAX_VALUE');
   let created = 0;
   for (const [supplierId, editionIds] of bySupplier) {
     created += await withTx(async (conn) => {
       const lines = [];
       for (const editionId of editionIds) {
-        // khóa dòng tồn kho rồi kiểm tra lại trong transaction
-        const [inv] = await query('SELECT qtyAvailable, minStockLevel, reorderQty FROM Inventory WHERE editionId = ? FOR UPDATE', [editionId], conn);
+        const [inv] = await query(
+          'SELECT i.qtyAvailable, i.minStockLevel, i.reorderQty, e.costPrice FROM Inventory i JOIN Edition e ON e.editionId = i.editionId WHERE i.editionId = ? FOR UPDATE',
+          [editionId],
+          conn,
+        );
         const [{ ok }] = await query(`SELECT ${stillNeeded} AS ok`, [editionId], conn);
         if (!inv || !ok || inv.qtyAvailable >= inv.minStockLevel) continue;
-        lines.push({ editionId, qty: Math.max(inv.reorderQty ?? 0, inv.minStockLevel - inv.qtyAvailable, 1) });
+        const qty = Math.max(inv.reorderQty ?? 0, inv.minStockLevel - inv.qtyAvailable, 1);
+        const value = qty * Number(inv.costPrice);
+        if (maxValue > 0 && value > maxValue) continue;
+        lines.push({ editionId, qty, value });
+      }
+      if (maxValue > 0) {
+        let total = 0;
+        for (let i = 0; i < lines.length; i++) {
+          total += lines[i].value;
+          if (total > maxValue) lines.length = i;
+        }
       }
       if (!lines.length) return 0;
       const purchaseOrderId = uuid(),
-        poCode = newCode('PO');
+        poCode = datedCode('PO');
       await query('INSERT INTO PurchaseOrder (purchaseOrderId, poCode, supplierId, isAuto) VALUES (?,?,?,TRUE)', [purchaseOrderId, poCode, supplierId], conn);
       for (const l of lines)
         await query(
@@ -86,34 +124,33 @@ export async function createAutoPurchaseOrders() {
         entityId: purchaseOrderId,
         newValue: { poCode, supplierId, lines: lines.length },
       });
+      if (emailOn) await queuePurchaseOrderEmail(conn, { purchaseOrderId, poCode, supplierId, lines });
       return 1;
     });
   }
   return created;
 }
 
-/** Tự đóng phiếu đặt hàng quá PO_AUTO_CLOSE_DAYS ngày chưa nhận đủ. */
-export async function autoClosePurchaseOrders() {
+async function autoClosePurchaseOrders() {
   const days = await getInt('PO_AUTO_CLOSE_DAYS');
   const stale = await query(`SELECT purchaseOrderId FROM PurchaseOrder WHERE status IN ('OPEN','PARTIALLY_RECEIVED') AND createdAt < NOW() - INTERVAL ? DAY`, [
     days,
   ]);
+  let closed = 0;
   for (const { purchaseOrderId } of stale) {
-    await withTx(async (conn) => {
-      const r = await query(
-        `UPDATE PurchaseOrder SET status='AUTO_CLOSED', closedAt=NOW() WHERE purchaseOrderId=? AND status IN ('OPEN','PARTIALLY_RECEIVED')`,
-        [purchaseOrderId],
-        conn,
-      );
-      if (r.affectedRows === 1)
-        await audit(conn, { action: 'AUTO_CLOSE', entityType: 'PURCHASE_ORDER', entityId: purchaseOrderId, reason: `Quá ${days} ngày chưa nhận đủ` });
+    closed += await withTx(async (conn) => {
+      const [po] = await query(`SELECT status FROM PurchaseOrder WHERE purchaseOrderId = ? FOR UPDATE`, [purchaseOrderId], conn);
+      if (!po || !['OPEN', 'PARTIALLY_RECEIVED'].includes(po.status)) return 0;
+      if ((await draftVouchersOfPo(conn, purchaseOrderId)).length) return 0;
+      await query(`UPDATE PurchaseOrder SET status='AUTO_CLOSED', closedAt=NOW() WHERE purchaseOrderId=?`, [purchaseOrderId], conn);
+      await audit(conn, { action: 'AUTO_CLOSE', entityType: 'PURCHASE_ORDER', entityId: purchaseOrderId, reason: `Quá ${days} ngày chưa nhận đủ` });
+      return 1;
     });
   }
-  return stale.length;
+  return closed;
 }
 
-/** Tự hủy phiếu nhập nháp quá IMPORT_DRAFT_AUTO_CANCEL_DAYS ngày chưa xác nhận. */
-export async function cancelStaleVoucherDrafts() {
+async function cancelStaleVoucherDrafts() {
   const days = await getInt('IMPORT_DRAFT_AUTO_CANCEL_DAYS');
   const stale = await query(`SELECT voucherId FROM ImportVoucher WHERE status='DRAFT' AND createdAt < NOW() - INTERVAL ? DAY`, [days]);
   for (const { voucherId } of stale) {
@@ -126,8 +163,7 @@ export async function cancelStaleVoucherDrafts() {
   return stale.length;
 }
 
-/** Email tóm tắt mỗi ngày các ấn bản dưới mức tồn tối thiểu (dedupeKey theo ngày + người nhận => không gửi trùng). */
-export async function sendLowStockDigest() {
+async function sendLowStockDigest() {
   const rows = await query(
     `SELECT e.isbn, w.title, i.qtyAvailable, i.minStockLevel
        FROM Inventory i JOIN Edition e ON e.editionId = i.editionId JOIN Work w ON w.workId = e.workId
@@ -150,4 +186,15 @@ export async function sendLowStockDigest() {
     }
   });
   return recipients.length;
+}
+
+export async function runInventoryJobs() {
+  const steps = [
+    ['recompute', async () => (await isOn('MINSTOCK_AUTO')) && recomputeStockLevels()],
+    ['auto-po', createAutoPurchaseOrders],
+    ['cancel-drafts', cancelStaleVoucherDrafts],
+    ['auto-close-po', autoClosePurchaseOrders],
+    ['low-stock-digest', sendLowStockDigest],
+  ];
+  for (const [name, run] of steps) await run().catch((e) => logger.error({ err: e, scope: `job:inventory:${name}` }, 'job lỗi'));
 }

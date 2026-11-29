@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+uploads/*
+!uploads/.gitkeep
+!uploads/covers/
+uploads/covers/*
+!uploads/covers/default.webp
+storage/*
+!storage/.gitkeep
+*.log

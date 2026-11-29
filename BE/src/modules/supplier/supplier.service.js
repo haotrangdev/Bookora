@@ -1,49 +1,7 @@
 import { query, withTx } from '../../db.js';
 import { uuid } from '../../utils/security.js';
-import { escapeLike, nameLike } from '../../utils/text.js';
-import { audit } from '../../services/audit.js';
+import { audit } from '../../lib/audit.js';
 import { notFound, conflict } from '../../utils/errors.js';
-import { limitOffset, paged } from '../../utils/pagination.js';
-
-const PAGE_SIZE = 20;
-
-export async function listSuppliers({ q, status, page }) {
-  const where = [],
-    params = [];
-  if (q) {
-    const n = nameLike(['name'], q);
-    where.push(`(${n.sql} OR phone LIKE ? OR email LIKE ?)`);
-    const like = `%${escapeLike(q)}%`;
-    params.push(...n.params, like, like);
-  }
-  if (status) {
-    where.push('status = ?');
-    params.push(status);
-  }
-  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const [{ total }] = await query(`SELECT COUNT(*) AS total FROM Supplier ${w}`, params);
-  const items = await query(`SELECT * FROM Supplier ${w} ORDER BY name LIMIT ? OFFSET ?`, [...params, ...limitOffset(page, PAGE_SIZE)]);
-  return paged(items, total, page, PAGE_SIZE);
-}
-
-export async function getSupplier(supplierId) {
-  const [supplier] = await query('SELECT * FROM Supplier WHERE supplierId = ?', [supplierId]);
-  if (!supplier) throw notFound('Không tìm thấy nhà cung cấp');
-  // Danh sách đầu sách đã nhập từ nhà cung cấp này: suy ra từ các phiếu nhập đã xác nhận
-  const editions = await query(
-    `SELECT e.editionId, e.isbn, w.title, COUNT(DISTINCT v.voucherId) AS voucherCount,
-            SUM(d.quantity) AS totalQuantity, MAX(v.importDate) AS lastImportDate
-       FROM ImportVoucher v
-       JOIN ImportVoucherDetail d ON d.voucherId = v.voucherId
-       JOIN Edition e ON e.editionId = d.editionId
-       JOIN Work w ON w.workId = e.workId
-      WHERE v.supplierId = ? AND v.status = 'CONFIRMED'
-      GROUP BY e.editionId, e.isbn, w.title
-      ORDER BY lastImportDate DESC`,
-    [supplierId],
-  );
-  return { ...supplier, editions };
-}
 
 export async function createSupplier(actor, d) {
   return withTx(async (conn) => {
@@ -51,8 +9,8 @@ export async function createSupplier(actor, d) {
     if (dup) throw conflict('Nhà cung cấp này đã tồn tại (trùng tên và số điện thoại)', 'SUPPLIER_EXISTS');
     const supplierId = uuid();
     await query(
-      `INSERT INTO Supplier (supplierId, name, phone, email, address, leadTimeDays) VALUES (?,?,?,?,?,?)`,
-      [supplierId, d.name, d.phone, d.email ?? null, d.address, d.leadTimeDays],
+      `INSERT INTO Supplier (supplierId, name, phone, email, address, leadTimeDays, defaultDiscountPct, paymentTermDays) VALUES (?,?,?,?,?,?,?,?)`,
+      [supplierId, d.name, d.phone, d.email ?? null, d.address, d.leadTimeDays, d.defaultDiscountPct ?? null, d.paymentTermDays ?? null],
       conn,
     );
     await audit(conn, { actorId: actor.accountId, action: 'CREATE', entityType: 'SUPPLIER', entityId: supplierId, newValue: d });
@@ -68,7 +26,7 @@ export async function updateSupplier(actor, supplierId, patch) {
       params = [],
       oldValue = {},
       newValue = {};
-    for (const k of ['name', 'phone', 'email', 'address', 'leadTimeDays', 'status']) {
+    for (const k of ['name', 'phone', 'email', 'address', 'leadTimeDays', 'defaultDiscountPct', 'paymentTermDays', 'status']) {
       if (patch[k] === undefined || patch[k] === cur[k]) continue;
       sets.push(`${k} = ?`);
       params.push(patch[k]);
@@ -82,7 +40,6 @@ export async function updateSupplier(actor, supplierId, patch) {
   });
 }
 
-/** Xóa nhà cung cấp: đã có phiếu nhập/phiếu đặt/được đặt làm mặc định => chỉ chuyển "Ngừng hợp tác". */
 export async function removeSupplier(actor, supplierId) {
   return withTx(async (conn) => {
     const [cur] = await query('SELECT * FROM Supplier WHERE supplierId = ? FOR UPDATE', [supplierId], conn);
@@ -90,8 +47,9 @@ export async function removeSupplier(actor, supplierId) {
     const [{ used }] = await query(
       `SELECT (SELECT COUNT(*) FROM ImportVoucher WHERE supplierId = ?)
             + (SELECT COUNT(*) FROM PurchaseOrder WHERE supplierId = ?)
-            + (SELECT COUNT(*) FROM Inventory WHERE defaultSupplierId = ?) AS used`,
-      [supplierId, supplierId, supplierId],
+            + (SELECT COUNT(*) FROM Inventory WHERE defaultSupplierId = ?)
+            + (SELECT COUNT(*) FROM SupplierEdition WHERE supplierId = ?) AS used`,
+      [supplierId, supplierId, supplierId, supplierId],
       conn,
     );
     if (used > 0) {

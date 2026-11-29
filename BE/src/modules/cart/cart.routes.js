@@ -2,15 +2,18 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { optionalAuth } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
-import { asyncHandler, json } from '../../utils/http.js';
+import { json } from '../../utils/http.js';
 import { uuid } from '../../utils/security.js';
+import { idParam } from '../../utils/schemas.js';
 import { config } from '../../config.js';
+import { DAY_MS } from '../../utils/date.js';
+import { QTY_CEILING } from '../../constants.js';
 import * as cart from './cart.service.js';
+import * as cartQ from './cart.query.js';
 
 export const CART_COOKIE = 'cart_sid';
-const THIRTY_DAYS = 30 * 24 * 3600 * 1000;
+const THIRTY_DAYS = 30 * DAY_MS;
 
-/** Thành viên: giỏ theo customerId. Khách vãng lai: giỏ theo cookie phiên trình duyệt (giữ 30 ngày). */
 const resolveOwner = (req, res, next) => {
   if (req.user?.customerId) {
     req.owner = { customerId: req.user.customerId };
@@ -25,24 +28,29 @@ const resolveOwner = (req, res, next) => {
   next();
 };
 
-const editionParam = z.object({ editionId: z.string().uuid() });
-const addBody = z.object({ editionId: z.string().uuid(), quantity: z.number().int().min(1).max(10).default(1) });
-const qtyBody = z.object({ quantity: z.number().int().min(1).max(10) });
+const editionParam = idParam('editionId');
+const addBody = z.object({ editionId: z.string().uuid(), quantity: z.number().int().min(1).max(QTY_CEILING).default(1) });
+const bundleParam = z.object({ bundleId: z.string().uuid() });
+const bundleBody = z.object({ sets: z.number().int().min(1).max(QTY_CEILING).default(1) });
+const qtyBody = z.object({ quantity: z.number().int().min(1).max(QTY_CEILING) });
 
 export const cartRouter = Router();
 cartRouter.use(optionalAuth, resolveOwner);
 
 cartRouter.get(
   '/',
-  json((req) => cart.getCart(req.owner)),
+  json((req) => cartQ.getCart(req.owner)),
 );
 cartRouter.post(
   '/items',
   validate(addBody),
-  asyncHandler(async (req, res) => {
-    const { editionId, quantity } = req.valid.body;
-    res.status(201).json(await cart.addItem(req.owner, editionId, quantity));
-  }),
+  json((req) => cart.addItem(req.owner, req.valid.body.editionId, req.valid.body.quantity), 201),
+);
+cartRouter.post(
+  '/bundles/:bundleId',
+  validate(bundleParam, 'params'),
+  validate(bundleBody),
+  json((req) => cart.addBundle(req.owner, req.valid.params.bundleId, req.valid.body.sets), 201),
 );
 cartRouter.patch(
   '/items/:editionId',

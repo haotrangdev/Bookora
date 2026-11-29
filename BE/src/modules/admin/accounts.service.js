@@ -1,14 +1,13 @@
-import bcrypt from 'bcryptjs';
+import bcrypt from 'bcrypt';
 import { query, withTx } from '../../db.js';
-import { audit } from '../../services/audit.js';
-import { enqueueEmail } from '../../services/mailer.js';
+import { audit } from '../../lib/audit.js';
+import { enqueueEmail } from '../../lib/mailer.js';
 import { conflict, forbidden, notFound } from '../../utils/errors.js';
-import { normalizeEmail, escapeLike, nameLike } from '../../utils/text.js';
+import { normalizeEmail } from '../../utils/text.js';
 import { randomToken, uuid } from '../../utils/security.js';
-import { issueSetPasswordLink } from '../auth/auth.service.js';
-import { limitOffset, paged } from '../../utils/pagination.js';
-
-const PAGE_SIZE = 20;
+import { issueSetPasswordLink } from '../auth/index.js';
+import { ROLE, ACCOUNT_STATUS } from '../../constants.js';
+import { resetStaffPermissions } from './permission.service.js';
 
 async function assertNotLastAdmin(conn, accountId) {
   const admins = await query(`SELECT accountId FROM Account WHERE role = 'ADMIN' AND status = 'ACTIVE' ORDER BY accountId FOR UPDATE`, [], conn);
@@ -17,52 +16,13 @@ async function assertNotLastAdmin(conn, accountId) {
 
 const revokeSessions = (conn, accountId) => query('UPDATE UserSession SET revokedAt = NOW() WHERE accountId = ? AND revokedAt IS NULL', [accountId], conn);
 
-export async function listCustomers({ q, status, page: p }) {
-  const where = ['a.deletedAt IS NULL'],
-    params = [];
-  if (q) {
-    const like = `%${escapeLike(q)}%`;
-    const n = nameLike(['c.fullName'], q);
-    where.push(`(${n.sql} OR a.email LIKE ? OR c.phone LIKE ?)`);
-    params.push(...n.params, like, like);
-  }
-  if (status) {
-    where.push('a.status = ?');
-    params.push(status);
-  }
-  const from = `FROM Customer c JOIN Account a ON a.accountId = c.accountId WHERE ${where.join(' AND ')}`;
-  const [{ total }] = await query(`SELECT COUNT(*) AS total ${from}`, params);
-  const rows = await query(
-    `SELECT c.customerId, a.accountId, c.fullName, a.email, c.phone, a.status, a.lastLoginAt, c.riskFlag, c.createdAt,
-            (SELECT COUNT(*) FROM Orders o WHERE o.customerId = c.customerId) AS orderCount
-       ${from} ORDER BY c.createdAt DESC, c.customerId LIMIT ? OFFSET ?`,
-    [...params, ...limitOffset(p, PAGE_SIZE)],
-  );
-  return paged(rows, total, p, PAGE_SIZE);
-}
-
-export async function getCustomer(customerId) {
-  const [c] = await query(
-    `SELECT c.customerId, a.accountId, c.fullName, a.email, c.phone, c.dateOfBirth, c.gender, c.accountBalance, c.riskFlag, a.status, a.lockReason, a.lastLoginAt, c.createdAt
-       FROM Customer c JOIN Account a ON a.accountId = c.accountId WHERE c.customerId = ?`,
-    [customerId],
-  );
-  if (!c) throw notFound('Không tìm thấy khách hàng');
-  const addresses = await query('SELECT * FROM Address WHERE customerId = ? ORDER BY isDefault DESC, lastUsedAt DESC', [customerId]);
-  const orders = await query(
-    `SELECT orderId, orderCode, orderStatus, paymentStatus, shippingStatus, paymentMethod, totalAmount, createdAt FROM Orders WHERE customerId = ? ORDER BY createdAt DESC LIMIT 50`,
-    [customerId],
-  );
-  return { ...c, addresses, orders };
-}
-
 export async function lockAccount(actor, accountId, reason) {
   if (actor.accountId === accountId) throw forbidden('Không thể tự khóa tài khoản của mình', 'CANNOT_LOCK_SELF');
   return withTx(async (conn) => {
     const [a] = await query('SELECT accountId, role, status, email FROM Account WHERE accountId = ? FOR UPDATE', [accountId], conn);
     if (!a) throw notFound('Không tìm thấy tài khoản');
-    if (a.status === 'LOCKED') throw conflict('Tài khoản đã bị khóa', 'ALREADY_LOCKED');
-    if (a.role === 'ADMIN') await assertNotLastAdmin(conn, accountId);
+    if (a.status === ACCOUNT_STATUS.LOCKED) throw conflict('Tài khoản đã bị khóa', 'ALREADY_LOCKED');
+    if (a.role === ROLE.ADMIN) await assertNotLastAdmin(conn, accountId);
     await query(`UPDATE Account SET status = 'LOCKED', lockReason = ? WHERE accountId = ?`, [reason, accountId], conn);
     await revokeSessions(conn, accountId);
     await enqueueEmail(conn, {
@@ -88,7 +48,7 @@ export async function unlockAccount(actor, accountId, reason) {
   return withTx(async (conn) => {
     const [a] = await query('SELECT accountId, status, emailVerifiedAt FROM Account WHERE accountId = ? FOR UPDATE', [accountId], conn);
     if (!a) throw notFound('Không tìm thấy tài khoản');
-    if (a.status !== 'LOCKED') throw conflict('Tài khoản không bị khóa', 'NOT_LOCKED');
+    if (a.status !== ACCOUNT_STATUS.LOCKED) throw conflict('Tài khoản không bị khóa', 'NOT_LOCKED');
     const status = a.emailVerifiedAt ? 'ACTIVE' : 'UNVERIFIED';
     await query('UPDATE Account SET status = ?, lockReason = NULL WHERE accountId = ?', [status, accountId], conn);
     await audit(conn, {
@@ -102,19 +62,6 @@ export async function unlockAccount(actor, accountId, reason) {
     });
     return { accountId, status };
   });
-}
-
-export async function listStaff({ q, page: p }) {
-  const n = q ? nameLike(['s.fullName'], q) : null;
-  const where = q ? `WHERE ${n.sql} OR a.email LIKE ?` : '',
-    params = q ? [...n.params, `%${escapeLike(q)}%`] : [];
-  const from = `FROM Staff s JOIN Account a ON a.accountId = s.accountId ${where}`;
-  const [{ total }] = await query(`SELECT COUNT(*) AS total ${from}`, params);
-  const rows = await query(
-    `SELECT s.staffId, a.accountId, s.fullName, a.email, s.phone, s.position, a.role, a.status, a.lastLoginAt, s.createdAt ${from} ORDER BY s.createdAt DESC, s.staffId LIMIT ? OFFSET ?`,
-    [...params, ...limitOffset(p, PAGE_SIZE)],
-  );
-  return paged(rows, total, p, PAGE_SIZE);
 }
 
 export async function createStaff(actor, d) {
@@ -134,8 +81,8 @@ export async function createStaff(actor, d) {
       throw e;
     }
     await query(
-      'INSERT INTO Staff (staffId, accountId, fullName, phone, position) VALUES (?,?,?,?,?)',
-      [staffId, accountId, d.fullName, d.phone ?? null, d.position],
+      'INSERT INTO Staff (staffId, accountId, fullName, phone, position, jobRole) VALUES (?,?,?,?,?,?)',
+      [staffId, accountId, d.fullName, d.phone ?? null, d.position, d.role === ROLE.ADMIN ? 'GENERAL' : (d.jobRole ?? 'GENERAL')],
       conn,
     );
     await issueSetPasswordLink(conn, accountId, email, d.fullName);
@@ -144,7 +91,7 @@ export async function createStaff(actor, d) {
       action: 'CREATE',
       entityType: 'STAFF',
       entityId: staffId,
-      newValue: { email, role: d.role, position: d.position },
+      newValue: { email, role: d.role, position: d.position, jobRole: d.jobRole ?? 'GENERAL' },
     });
     return { staffId, accountId, email, role: d.role };
   });
@@ -159,7 +106,7 @@ export async function updateStaff(actor, staffId, d) {
     );
     if (!s) throw notFound('Không tìm thấy nhân viên');
     const roleChanged = d.role && d.role !== s.role;
-    if (roleChanged && s.role === 'ADMIN') await assertNotLastAdmin(conn, s.accountId);
+    if (roleChanged && s.role === ROLE.ADMIN) await assertNotLastAdmin(conn, s.accountId);
     await query(
       'UPDATE Staff SET fullName = ?, phone = ?, position = ? WHERE staffId = ?',
       [d.fullName ?? s.fullName, d.phone === undefined ? s.phone : d.phone, d.position ?? s.position, staffId],
@@ -167,6 +114,7 @@ export async function updateStaff(actor, staffId, d) {
     );
     if (roleChanged) {
       await query('UPDATE Account SET role = ? WHERE accountId = ?', [d.role, s.accountId], conn);
+      await resetStaffPermissions(conn, staffId);
       await revokeSessions(conn, s.accountId);
     }
     await audit(conn, {
@@ -178,6 +126,23 @@ export async function updateStaff(actor, staffId, d) {
       newValue: d,
     });
     return { staffId, role: d.role ?? s.role };
+  });
+}
+
+export async function resetStaffTotp(actor, staffId) {
+  return withTx(async (conn) => {
+    const [s] = await query(
+      `SELECT s.staffId, a.accountId, a.totpEnabledAt FROM Staff s JOIN Account a ON a.accountId = s.accountId WHERE s.staffId = ? FOR UPDATE`,
+      [staffId],
+      conn,
+    );
+    if (!s) throw notFound('Không tìm thấy nhân viên');
+    if (s.accountId === actor.accountId) throw forbidden('Hãy tự tắt 2FA bằng mã xác thực của bạn', 'CANNOT_RESET_OWN_TOTP');
+    if (!s.totpEnabledAt) throw conflict('Nhân viên chưa bật xác thực 2 lớp', 'TOTP_NOT_ENABLED');
+    await query('UPDATE Account SET totpSecret = NULL, totpEnabledAt = NULL WHERE accountId = ?', [s.accountId], conn);
+    await revokeSessions(conn, s.accountId);
+    await audit(conn, { actorId: actor.accountId, action: 'TOTP_RESET', entityType: 'ACCOUNT', entityId: s.accountId });
+    return { staffId, enabled: false };
   });
 }
 

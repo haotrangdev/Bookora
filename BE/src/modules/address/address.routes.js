@@ -4,12 +4,12 @@ import { requireCustomer } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { json } from '../../utils/http.js';
 import * as svc from './address.service.js';
-import { phone, idParam } from '../../utils/schemas.js';
+import { phone, idParam, text } from '../../utils/schemas.js';
+import * as addressQ from './address.query.js';
 
-const text = (max) => z.string().trim().min(1).max(max);
 const loc = {
   ghnProvinceId: z.number().int().positive(),
-  ghnDistrictId: z.number().int().positive(),
+  ghnDistrictId: z.number().int().positive().optional(),
   ghnWardCode: z.string().trim().min(1).max(20),
 };
 const createBody = z.object({ receiverName: text(100), phone, detail: text(255), ...loc, isDefault: z.boolean().optional() });
@@ -25,19 +25,16 @@ const patchBody = z
   })
   .partial()
   .refine((d) => Object.keys(d).length > 0, { message: 'Không có thay đổi nào' })
-  .refine(
-    (d) =>
-      [d.ghnProvinceId, d.ghnDistrictId, d.ghnWardCode].every((v) => v === undefined) ||
-      [d.ghnProvinceId, d.ghnDistrictId, d.ghnWardCode].every((v) => v !== undefined),
-    { message: 'Đổi khu vực cần gửi đủ tỉnh, quận và phường' },
-  );
+  .refine((d) => (d.ghnProvinceId === undefined) === (d.ghnWardCode === undefined) && (d.ghnDistrictId === undefined || d.ghnProvinceId !== undefined), {
+    message: 'Đổi khu vực cần gửi đủ tỉnh và phường (kèm quận nếu dùng địa chỉ 3 cấp)',
+  });
 const addressParam = idParam('addressId');
 
 export const addressRouter = Router();
 addressRouter.use(requireCustomer);
 addressRouter.get(
   '/',
-  json((req) => svc.listAddresses(req.user.customerId)),
+  json((req) => addressQ.listAddresses(req.user.customerId)),
 );
 addressRouter.post(
   '/',
@@ -59,6 +56,11 @@ addressRouter.post(
   '/:addressId/confirm',
   validate(addressParam, 'params'),
   json((req) => svc.confirmAddress(req.user.customerId, req.valid.params.addressId)),
+);
+addressRouter.get(
+  '/:addressId/v2-suggestions',
+  validate(addressParam, 'params'),
+  json((req) => svc.suggestTwoLevel(req.user.customerId, req.valid.params.addressId)),
 );
 addressRouter.delete(
   '/:addressId',

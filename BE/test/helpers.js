@@ -1,30 +1,60 @@
 import './env.js';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
 import { pool, query } from '../src/db.js';
 import { uuid } from '../src/utils/security.js';
-import { ensureDefaultCover } from '../src/modules/admin/book.service.js';
-import { createStaffAccount } from '../src/modules/auth/auth.service.js';
+import { ensureDefaultCover } from '../src/modules/catalog/index.js';
+import { createStaffAccount } from '../src/modules/auth/index.js';
 
 export const rnd = Math.random().toString(36).slice(2, 8);
 const P = 6_000_000 + Math.floor(Math.random() * 900_000),
   D = P + 1;
 export const realFetch = globalThis.fetch;
-export const ghn = { fee: 25000, calls: [], createFail: 0, createdCodes: 0, statuses: {}, detailExtra: {}, clientLookup: null };
+export const ghn = { returnFee: 12000, fee: 25000, calls: [], createFail: 0, createdCodes: 0, statuses: {}, detailExtra: {}, clientLookup: null };
 let seq = 0,
   server,
   base;
+export const ghnV2 = { provinces: [], wards: {} };
 export const ctx = {};
+export const geo = { provinceId: P, districtId: D, wardCode: `${rnd}W1` };
+export const baseUrl = () => base;
+
+export const bookApi = { google: null, openLibrary: null, calls: [], cover: true };
+
+function fakeBookFetch(url) {
+  const u = String(url);
+  bookApi.calls.push(u);
+  const reply = (json) => Promise.resolve(new Response(JSON.stringify(json ?? {}), { status: json ? 200 : 404 }));
+  return reply(u.startsWith(config.bookLookup.googleUrl) ? bookApi.google : bookApi.openLibrary);
+}
+
+const COVER_HOST = 'https://covers.openlibrary.org/';
+async function fakeCover() {
+  if (!bookApi.cover) return new Response('', { status: 404 });
+  const png = await sharp({ create: { width: 40, height: 60, channels: 3, background: '#c33' } })
+    .png()
+    .toBuffer();
+  return new Response(png, { status: 200, headers: { 'content-type': 'image/png' } });
+}
 
 function fakeFetch(url, opts) {
+  if (String(url).startsWith(COVER_HOST)) return fakeCover();
+  if (String(url).startsWith(config.bookLookup.googleUrl) || String(url).startsWith(config.bookLookup.openLibraryUrl)) return fakeBookFetch(url);
   if (!String(url).startsWith(config.ghn.baseUrl)) return realFetch(url, opts);
   const [path, qs] = String(url).slice(config.ghn.baseUrl.length).split('?');
   const body = opts?.body ? JSON.parse(opts.body) : Object.fromEntries(new URLSearchParams(qs));
   ghn.calls.push({ path, body });
   const reply = (json, status = 200) => Promise.resolve(new Response(JSON.stringify(json), { status }));
   if (path === '/v2/shipping-order/fee') return reply({ code: 200, data: { total: ghn.fee } });
+  if (path === '/v3/master-data/province' || path === '/v3/master-data/ward/all-by-province-id') {
+    const all = path.endsWith('province') ? ghnV2.provinces : (ghnV2.wards[body.province_id] ?? []);
+    return reply({ code: 200, data: all.slice(Number(body.offset), Number(body.offset) + Number(body.limit)) });
+  }
+  if (path === '/v2/shipping-order/preview') return reply({ code: 200, data: { total_fee: ghn.fee } });
   if (path === '/v2/switch-status/cancel') return reply({ code: 200, data: [] });
+  if (path === '/v2/shipping-order/update') return reply({ code: 200, data: {} });
   if (path === '/v2/shipping-order/create') {
     if (ghn.createFail > 0) {
       ghn.createFail--;
@@ -34,6 +64,8 @@ function fakeFetch(url, opts) {
   }
   if (path === '/v2/shipping-order/detail-by-client-code')
     return ghn.clientLookup ? reply({ code: 200, data: ghn.clientLookup }) : reply({ code: 400, message: 'not found' }, 400);
+  if (path === '/v2/shipping-order/soc')
+    return reply({ code: 200, data: { order_code: body.order_code, detail: { main_service: ghn.fee, return: ghn.returnFee } } });
   if (path === '/v2/shipping-order/detail')
     return reply({ code: 200, data: { status: ghn.statuses[body.order_code] ?? 'ready_to_pick', ...ghn.detailExtra[body.order_code] } });
   return reply({ code: 404, message: 'not mocked' }, 404);
@@ -50,9 +82,7 @@ export async function api(method, path, { body, token, headers } = {}) {
 
 export async function setup() {
   Object.assign(config.ghn, { token: 'test-token', shopId: '999', webhookToken: 'whk', autoCreate: false });
-  // webhookSecret rỗng để dùng đường kiểm API key; nếu không, .env có SEPAY_WEBHOOK_SECRET sẽ làm mọi webhook giả bị 401
   Object.assign(config.sepay, { apiKey: 'sepay-key', webhookSecret: '', bank: 'MBBank', accountNo: '0123456789', accountName: 'NHA SACH' });
-  Object.assign(config.vnpay, { tmnCode: 'TMNTEST', secret: 'vnpay-secret' });
   globalThis.fetch = fakeFetch;
   server = createApp().listen(0);
   base = `http://127.0.0.1:${server.address().port}`;
@@ -63,6 +93,8 @@ export async function setup() {
   await createStaffAccount({ email: `nv_${rnd}@example.com`, password: 'Staff12345', fullName: 'Nhân viên', role: 'STAFF', position: 'Nhân viên kho' });
   ctx.adminToken = (await api('POST', '/api/auth/login', { body: { email: `ad_${rnd}@example.com`, password: 'Admin12345' } })).data.token;
   ctx.staffToken = (await api('POST', '/api/auth/login', { body: { email: `nv_${rnd}@example.com`, password: 'Staff12345' } })).data.token;
+  await api('POST', '/api/staff/pos/shifts/open', { token: ctx.staffToken, body: { openingCash: 0 } });
+  await query("UPDATE SystemParameter SET paramValue = '0' WHERE paramKey IN ('POINTS_EARN_AFTER_RETURN_WINDOW','CHECKOUT_BLOCK_BELOW_COST')");
   await query('INSERT INTO GhnProvince (provinceId, name) VALUES (?, ?)', [P, 'Tỉnh Test']);
   await query('INSERT INTO GhnDistrict (districtId, provinceId, name) VALUES (?,?,?)', [D, P, 'Quận Test']);
   await query('INSERT INTO GhnWard (districtId, wardCode, name) VALUES (?,?,?)', [D, `${rnd}W1`, 'Phường Test']);
@@ -73,7 +105,7 @@ export async function teardown() {
   server.close();
   await pool.end();
 }
-export const resetGhn = () => Object.assign(ghn, { fee: 25000, calls: [], createFail: 0, statuses: {}, detailExtra: {}, clientLookup: null });
+export const resetGhn = () => Object.assign(ghn, { returnFee: 12000, fee: 25000, calls: [], createFail: 0, statuses: {}, detailExtra: {}, clientLookup: null });
 
 const isbn13 = () => {
   const d = '978608' + String(Math.floor(Math.random() * 1e6)).padStart(6, '0');
@@ -99,6 +131,14 @@ export async function mkEdition(title, listPrice, stock, extra = {}) {
   assert.equal(r.status, 201, JSON.stringify(r.data));
   await query('UPDATE Inventory SET qtyOnHand = ? WHERE editionId = ?', [stock, r.data.editionId]);
   return r.data.editionId;
+}
+
+export async function newStaff(tag, role = 'STAFF') {
+  const email = `${tag}${++seq}_${rnd}@example.com`;
+  await createStaffAccount({ email, password: 'Staff12345', fullName: `NV ${tag}`, role, position: 'Thu ngân' });
+  const token = (await api('POST', '/api/auth/login', { body: { email, password: 'Staff12345' } })).data.token;
+  const [{ staffId }] = await query('SELECT s.staffId FROM Staff s JOIN Account a ON a.accountId = s.accountId WHERE a.email = ?', [email]);
+  return { token, staffId, email };
 }
 
 export async function newCustomer(tag) {

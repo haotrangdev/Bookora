@@ -1,27 +1,13 @@
 import { query, withTx } from '../../db.js';
 import { uuid } from '../../utils/security.js';
-import { escapeLike } from '../../utils/text.js';
-import { audit } from '../../services/audit.js';
+import { audit } from '../../lib/audit.js';
 import { notFound, conflict, unprocessable } from '../../utils/errors.js';
-import { getCart } from '../cart/cart.service.js';
+import { getCart } from '../cart/index.js';
 import { vnd } from '../../utils/format.js';
+import { CODE_STATUS, DISCOUNT_TYPE } from '../../constants.js';
 
-const PAGE_SIZE = 20;
 const normalizeCode = (c = '') => c.trim().toUpperCase();
 
-const phaseSql = `CASE WHEN d.status = 'INACTIVE' THEN 'PAUSED'
-                       WHEN d.status = 'EXPIRED' OR d.endAt <= NOW() THEN 'ENDED'
-                       WHEN d.totalUsageLimit IS NOT NULL AND d.usedCount >= d.totalUsageLimit THEN 'USED_UP'
-                       WHEN d.startAt > NOW() THEN 'SCHEDULED' ELSE 'RUNNING' END`;
-
-// ---------------------------------------------------------------------------
-// Tính giảm giá
-// ---------------------------------------------------------------------------
-
-/**
- * Các dòng hàng đủ điều kiện của mã: loại sách đang khuyến mãi (excludeOnSale) và giới hạn theo thể loại
- * (thể loại được chọn + thể loại con trực tiếp). `lines` = [{ editionId, quantity, unitPrice, listPrice }].
- */
 async function eligibleLines(conn, code, lines) {
   let list = lines;
   if (code.excludeOnSale) list = list.filter((l) => l.unitPrice >= l.listPrice);
@@ -38,21 +24,30 @@ async function eligibleLines(conn, code, lines) {
   return list.filter((l) => allowed.has(l.editionId));
 }
 
-/** Số tiền giảm (đồng, làm tròn xuống): PERCENT có trần maxDiscount; FIXED; không vượt tiền hàng đủ điều kiện. */
 export function computeDiscount(code, eligibleSubtotal) {
-  let amount = code.type === 'PERCENT' ? Math.floor((eligibleSubtotal * code.value) / 100) : Math.floor(code.value);
+  let amount = code.type === DISCOUNT_TYPE.PERCENT ? Math.floor((eligibleSubtotal * code.value) / 100) : Math.floor(code.value);
   if (code.maxDiscount != null) amount = Math.min(amount, code.maxDiscount);
   return Math.max(0, Math.min(amount, eligibleSubtotal));
 }
 
-/**
- * Kiểm tra và tính giảm giá cho một mã. Ném 422 với `code` lỗi rõ ràng.
- * `code` là dòng DiscountCode (đã khóa FOR UPDATE nếu đang trong luồng đặt hàng).
- */
-async function evaluate(conn, code, customerId, lines) {
+const isShip = (code) => code.type === DISCOUNT_TYPE.FREESHIP;
+
+export function computeShipDiscount(code, shippingFee) {
+  const amount = Math.floor((shippingFee * code.value) / 100);
+  return Math.max(0, Math.min(code.maxDiscount != null ? Math.min(amount, code.maxDiscount) : amount, shippingFee));
+}
+
+function assertKind(code, kind) {
+  if (kind === 'SHIP' && !isShip(code)) throw unprocessable('Đây không phải mã miễn phí vận chuyển', 'CODE_WRONG_KIND');
+  if (kind !== 'SHIP' && isShip(code)) throw unprocessable('Mã miễn phí vận chuyển cần nhập ở ô mã freeship', 'CODE_WRONG_KIND');
+}
+
+async function evaluate(conn, code, customerId, lines, { kind = 'ITEM', shippingFee = 0, phone = null } = {}) {
+  assertKind(code, kind);
+  if (code.customerId && code.customerId !== customerId) throw unprocessable('Mã giảm giá không tồn tại', 'CODE_NOT_FOUND');
   const now = new Date();
-  if (code.status === 'INACTIVE') throw unprocessable('Mã giảm giá đã ngừng áp dụng', 'CODE_INACTIVE');
-  if (code.status === 'EXPIRED' || code.endAt <= now) throw unprocessable('Mã giảm giá đã hết hạn', 'CODE_EXPIRED');
+  if (code.status === CODE_STATUS.INACTIVE) throw unprocessable('Mã giảm giá đã ngừng áp dụng', 'CODE_INACTIVE');
+  if (code.status === CODE_STATUS.EXPIRED || code.endAt <= now) throw unprocessable('Mã giảm giá đã hết hạn', 'CODE_EXPIRED');
   if (code.startAt > now) throw unprocessable('Mã giảm giá chưa đến thời gian áp dụng', 'CODE_NOT_STARTED');
   if (code.totalUsageLimit != null && code.usedCount >= code.totalUsageLimit) throw unprocessable('Mã giảm giá đã hết lượt sử dụng', 'CODE_USED_UP');
   if (code.perCustomerLimit != null) {
@@ -62,6 +57,14 @@ async function evaluate(conn, code, customerId, lines) {
       conn,
     );
     if (n >= code.perCustomerLimit) throw unprocessable('Bạn đã dùng hết số lượt của mã này', 'CODE_CUSTOMER_LIMIT');
+  }
+  if (code.perPhoneLimit != null && phone) {
+    const [{ n }] = await query(
+      'SELECT COUNT(*) AS n FROM DiscountCodeUsage WHERE discountCodeId = ? AND phone = ? AND returnedAt IS NULL',
+      [code.discountCodeId, phone],
+      conn,
+    );
+    if (n >= code.perPhoneLimit) throw unprocessable('Số điện thoại nhận hàng này đã dùng hết số lượt của mã', 'CODE_PHONE_LIMIT');
   }
   const eligible = await eligibleLines(conn, code, lines);
   const eligibleSubtotal = eligible.reduce((s, l) => s + l.unitPrice * l.quantity, 0);
@@ -73,8 +76,12 @@ async function evaluate(conn, code, customerId, lines) {
       eligibleSubtotal,
     });
   }
+  if (isShip(code)) {
+    if (shippingFee <= 0) throw unprocessable('Đơn hàng không có phí vận chuyển để giảm', 'CODE_NO_SHIPPING');
+    return { discountCodeId: code.discountCodeId, code: code.code, amount: computeShipDiscount(code, shippingFee), eligibleSubtotal, subtotal };
+  }
   const amount = computeDiscount(code, eligibleSubtotal);
-  return { discountCodeId: code.discountCodeId, code: code.code, amount, eligibleSubtotal, subtotal };
+  return { discountCodeId: code.discountCodeId, code: code.code, amount, eligibleSubtotal, subtotal, eligibleEditionIds: eligible.map((l) => l.editionId) };
 }
 
 async function findByCode(conn, rawCode, forUpdate = false) {
@@ -83,11 +90,6 @@ async function findByCode(conn, rawCode, forUpdate = false) {
   return row;
 }
 
-// ---------------------------------------------------------------------------
-// Phía khách hàng / luồng đặt hàng
-// ---------------------------------------------------------------------------
-
-/** Xem trước mức giảm theo giỏ hàng hiện tại (chưa trừ lượt). */
 export async function previewForCart(customerId, rawCode) {
   const cart = await getCart({ customerId });
   const lines = cart.items
@@ -95,90 +97,40 @@ export async function previewForCart(customerId, rawCode) {
     .map((i) => ({ editionId: i.editionId, quantity: i.quantity, unitPrice: i.unitPrice, listPrice: i.listPrice }));
   if (!lines.length) throw unprocessable('Giỏ hàng không có sản phẩm có thể đặt', 'CART_EMPTY');
   const code = await findByCode(undefined, rawCode);
-  const r = await evaluate(undefined, code, customerId, lines);
+  const { eligibleEditionIds: _internal, ...r } = await evaluate(undefined, code, customerId, lines);
   return { ...r, totalAfterDiscount: r.subtotal - r.amount };
 }
 
-/** Đánh giá mã trên một tập dòng hàng cho trước (báo giá checkout) — không khóa, không trừ lượt. */
-export async function evaluateCodeForLines(customerId, rawCode, lines, conn) {
+export async function evaluateCodeForLines(customerId, rawCode, lines, conn, opts) {
   const code = await findByCode(conn, rawCode);
-  return evaluate(conn, code, customerId, lines);
+  return evaluate(conn, code, customerId, lines, opts);
 }
 
-/**
- * DÙNG TRONG TRANSACTION ĐẶT HÀNG (trước khi INSERT Orders): khóa dòng mã, kiểm tra lại toàn bộ điều kiện
- * rồi tăng usedCount trong cùng transaction => nhiều khách đặt cùng lúc không vượt tổng lượt / lượt mỗi khách.
- * Trả { discountCodeId, amount }. Sau khi INSERT Orders phải gọi `recordDiscountUsage`.
- */
-export async function claimDiscountCode(conn, { code: rawCode, customerId, lines }) {
+export async function claimDiscountCode(conn, { code: rawCode, customerId, lines, kind, shippingFee, phone }) {
   const code = await findByCode(conn, rawCode, true);
-  const r = await evaluate(conn, code, customerId, lines);
+  const r = await evaluate(conn, code, customerId, lines, { kind, shippingFee, phone });
   await query('UPDATE DiscountCode SET usedCount = usedCount + 1 WHERE discountCodeId = ?', [code.discountCodeId], conn);
-  return { discountCodeId: code.discountCodeId, amount: r.amount };
+  return { discountCodeId: code.discountCodeId, amount: r.amount, eligibleEditionIds: r.eligibleEditionIds };
 }
 
-/** Ghi lượt dùng gắn với đơn (mỗi đơn tối đa một mã). Gọi sau khi đã INSERT Orders, cùng transaction. */
-export async function recordDiscountUsage(conn, { discountCodeId, customerId, orderId }) {
+export async function recordDiscountUsage(conn, { discountCodeId, customerId, orderId, phone }) {
   await query(
-    'INSERT INTO DiscountCodeUsage (usageId, discountCodeId, customerId, orderId) VALUES (?,?,?,?)',
-    [uuid(), discountCodeId, customerId, orderId],
+    'INSERT INTO DiscountCodeUsage (usageId, discountCodeId, customerId, orderId, phone) VALUES (?,?,?,?,?)',
+    [uuid(), discountCodeId, customerId, orderId, phone ?? null],
     conn,
   );
 }
 
-/**
- * Trả lượt mã ĐÚNG MỘT LẦN khi đơn hủy / hết hạn thanh toán / hoàn về / trả hàng.
- * Chống trùng bằng cờ Orders.discountReturnedAt (UPDATE có điều kiện => chỉ một lời gọi thắng).
- * Trả true nếu lần gọi này đã trả lượt.
- */
 export async function releaseDiscountCode(conn, orderId) {
   const [res] = await conn.query(
-    'UPDATE Orders SET discountReturnedAt = NOW() WHERE orderId = ? AND discountCodeId IS NOT NULL AND discountReturnedAt IS NULL',
+    'UPDATE Orders SET discountReturnedAt = NOW() WHERE orderId = ? AND (discountCodeId IS NOT NULL OR shipDiscountCodeId IS NOT NULL) AND discountReturnedAt IS NULL',
     [orderId],
   );
   if (res.affectedRows !== 1) return false;
-  const [order] = await query('SELECT discountCodeId FROM Orders WHERE orderId = ?', [orderId], conn);
+  const usages = await query('SELECT discountCodeId FROM DiscountCodeUsage WHERE orderId = ? AND returnedAt IS NULL', [orderId], conn);
   await query('UPDATE DiscountCodeUsage SET returnedAt = NOW() WHERE orderId = ? AND returnedAt IS NULL', [orderId], conn);
-  await query('UPDATE DiscountCode SET usedCount = GREATEST(usedCount - 1, 0) WHERE discountCodeId = ?', [order.discountCodeId], conn);
+  for (const u of usages) await query('UPDATE DiscountCode SET usedCount = GREATEST(usedCount - 1, 0) WHERE discountCodeId = ?', [u.discountCodeId], conn);
   return true;
-}
-
-// ---------------------------------------------------------------------------
-// Quản trị
-// ---------------------------------------------------------------------------
-
-export async function listCodes({ q, phase, page }) {
-  const where = [],
-    params = [];
-  if (q) {
-    where.push('d.code LIKE ?');
-    params.push(`%${escapeLike(q.toUpperCase())}%`);
-  }
-  if (phase) {
-    where.push(`${phaseSql} = ?`);
-    params.push(phase);
-  }
-  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const [{ total }] = await query(`SELECT COUNT(*) AS total FROM DiscountCode d ${w}`, params);
-  const items = await query(`SELECT d.*, ${phaseSql} AS phase FROM DiscountCode d ${w} ORDER BY d.startAt DESC, d.code LIMIT ? OFFSET ?`, [
-    ...params,
-    PAGE_SIZE,
-    (page - 1) * PAGE_SIZE,
-  ]);
-  return { items, page, pageSize: PAGE_SIZE, total, totalPages: Math.ceil(total / PAGE_SIZE) };
-}
-
-export async function getCode(discountCodeId) {
-  const [d] = await query(`SELECT d.*, ${phaseSql} AS phase FROM DiscountCode d WHERE d.discountCodeId = ?`, [discountCodeId]);
-  if (!d) throw notFound('Không tìm thấy mã giảm giá');
-  const categories = await query(
-    `SELECT c.categoryId, c.name FROM DiscountCodeCategory dc JOIN Category c ON c.categoryId = dc.categoryId WHERE dc.discountCodeId = ? ORDER BY c.name`,
-    [discountCodeId],
-  );
-  const [{ activeUses }] = await query('SELECT COUNT(*) AS activeUses FROM DiscountCodeUsage WHERE discountCodeId = ? AND returnedAt IS NULL', [
-    discountCodeId,
-  ]);
-  return { ...d, categories, activeUses };
 }
 
 async function checkCategories(conn, categoryIds) {
@@ -197,8 +149,8 @@ export async function createCode(actor, d) {
     const categories = await checkCategories(conn, d.categoryIds);
     const discountCodeId = uuid();
     await query(
-      `INSERT INTO DiscountCode (discountCodeId, code, type, value, minOrderValue, maxDiscount, totalUsageLimit, perCustomerLimit, excludeOnSale, startAt, endAt)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO DiscountCode (discountCodeId, code, type, value, minOrderValue, maxDiscount, totalUsageLimit, perCustomerLimit, perPhoneLimit, excludeOnSale, startAt, endAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         discountCodeId,
         code,
@@ -208,6 +160,7 @@ export async function createCode(actor, d) {
         d.maxDiscount ?? null,
         d.totalUsageLimit ?? null,
         d.perCustomerLimit ?? null,
+        d.perPhoneLimit ?? null,
         d.excludeOnSale,
         d.startAt,
         d.endAt,
@@ -226,7 +179,19 @@ export async function createCode(actor, d) {
   });
 }
 
-const PATCHABLE = ['value', 'type', 'minOrderValue', 'maxDiscount', 'totalUsageLimit', 'perCustomerLimit', 'excludeOnSale', 'startAt', 'endAt', 'status'];
+const PATCHABLE = [
+  'value',
+  'type',
+  'minOrderValue',
+  'maxDiscount',
+  'totalUsageLimit',
+  'perCustomerLimit',
+  'perPhoneLimit',
+  'excludeOnSale',
+  'startAt',
+  'endAt',
+  'status',
+];
 
 export async function updateCode(actor, discountCodeId, patch) {
   return withTx(async (conn) => {
@@ -236,12 +201,12 @@ export async function updateCode(actor, discountCodeId, patch) {
     const next = { ...cur };
     for (const k of PATCHABLE) if (patch[k] !== undefined) next[k] = patch[k];
     if (!(next.startAt < next.endAt)) throw unprocessable('Thời gian bắt đầu phải trước thời gian kết thúc', 'INVALID_TIME_RANGE');
-    if (next.type === 'PERCENT' && next.value > 100) throw unprocessable('Phần trăm giảm không vượt quá 100', 'INVALID_VALUE');
+    if ((next.type === DISCOUNT_TYPE.PERCENT || next.type === DISCOUNT_TYPE.FREESHIP) && next.value > 100)
+      throw unprocessable('Phần trăm giảm không vượt quá 100', 'INVALID_VALUE');
     if (next.totalUsageLimit != null && next.totalUsageLimit < cur.usedCount) {
       throw unprocessable(`Tổng lượt không được nhỏ hơn số lượt đã dùng (${cur.usedCount})`, 'LIMIT_BELOW_USED');
     }
-    if (cur.status === 'EXPIRED') {
-      // gia hạn => chạy lại
+    if (cur.status === CODE_STATUS.EXPIRED) {
       if (next.endAt <= new Date()) throw conflict('Mã đã hết hạn. Hãy gia hạn (đặt thời gian kết thúc ở tương lai) hoặc tạo mã mới', 'CODE_ENDED');
       if (patch.status === undefined) next.status = 'ACTIVE';
     }
@@ -273,7 +238,6 @@ export async function updateCode(actor, discountCodeId, patch) {
   });
 }
 
-/** Mã chưa từng có đơn dùng => xóa hẳn; ngược lại chuyển "Ngừng áp dụng" (INACTIVE) để giữ lịch sử đơn. */
 export async function removeCode(actor, discountCodeId) {
   return withTx(async (conn) => {
     const [cur] = await query('SELECT * FROM DiscountCode WHERE discountCodeId = ? FOR UPDATE', [discountCodeId], conn);
@@ -284,7 +248,7 @@ export async function removeCode(actor, discountCodeId) {
       conn,
     );
     if (used > 0) {
-      if (cur.status !== 'INACTIVE') {
+      if (cur.status !== CODE_STATUS.INACTIVE) {
         await query(`UPDATE DiscountCode SET status = 'INACTIVE' WHERE discountCodeId = ?`, [discountCodeId], conn);
         await audit(conn, {
           actorId: actor.accountId,
@@ -304,7 +268,6 @@ export async function removeCode(actor, discountCodeId) {
   });
 }
 
-/** Job: mã quá hạn => "Hết hiệu lực". */
 export async function expireDiscountCodes() {
   const res = await query(`UPDATE DiscountCode SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND endAt <= NOW()`);
   return { expired: res.affectedRows };

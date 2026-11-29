@@ -1,10 +1,12 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { requireCustomer, requireRole } from '../../middleware/auth.js';
+import { requireCustomer, requirePerm } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 import { json } from '../../utils/http.js';
-import { page, uuid, idParam, reason } from '../../utils/schemas.js';
+import { page, uuid, idParam, reason, zEnum } from '../../utils/schemas.js';
 import * as svc from './review.service.js';
+import { REVIEW_STATUS } from '../../constants.js';
+import * as reviewQ from './review.query.js';
 
 const rating = z.number().int().min(1).max(5);
 const comment = z
@@ -19,14 +21,14 @@ bookReviewRouter.get(
   '/:workId/reviews',
   validate(idParam('workId'), 'params'),
   validate(z.object({ rating: z.coerce.number().int().min(1).max(5).optional(), page }), 'query'),
-  json((req) => svc.listWorkReviews(req.valid.params.workId, req.valid.query)),
+  json((req) => reviewQ.listWorkReviews(req.valid.params.workId, req.valid.query)),
 );
 
 export const reviewRouter = Router();
 reviewRouter.use(requireCustomer);
 reviewRouter.get(
   '/mine',
-  json((req) => svc.listMine(req.user.customerId)),
+  json((req) => reviewQ.listMine(req.user.customerId)),
 );
 reviewRouter.post(
   '/',
@@ -56,11 +58,11 @@ reviewRouter.post(
 );
 
 export const reviewAdminRouter = Router();
-reviewAdminRouter.use(requireRole('ADMIN'));
+reviewAdminRouter.use(requirePerm('review.moderate'));
 reviewAdminRouter.get(
   '/',
-  validate(z.object({ status: z.enum(['VISIBLE', 'HIDDEN']).optional(), q: z.string().trim().min(1).max(100).optional(), page }), 'query'),
-  json((req) => svc.listAllReviews(req.valid.query)),
+  validate(z.object({ status: zEnum(REVIEW_STATUS).optional(), q: z.string().trim().min(1).max(100).optional(), page }), 'query'),
+  json((req) => reviewQ.listAllReviews(req.valid.query)),
 );
 reviewAdminRouter.post(
   '/:reviewId/hide',

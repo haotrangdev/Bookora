@@ -1,10 +1,13 @@
-import 'dotenv/config';
 import { createStaffAccount } from '../src/modules/auth/auth.service.js';
 import { pool } from '../src/db.js';
 
 const { ADMIN_EMAIL, ADMIN_PASSWORD, ADMIN_NAME = 'Quản trị viên' } = process.env;
 if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
   console.error('Cần đặt ADMIN_EMAIL và ADMIN_PASSWORD trong .env');
+  process.exit(1);
+}
+if (process.env.NODE_ENV === 'production' && ADMIN_PASSWORD === 'Admin12345') {
+  console.error('ADMIN_PASSWORD đang là mật khẩu mẫu của .env.example, hãy đặt mật khẩu khác');
   process.exit(1);
 }
 try {

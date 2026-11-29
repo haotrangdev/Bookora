@@ -2,13 +2,10 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { query } from '../db.js';
 import { unauthorized, forbidden } from '../utils/errors.js';
-import { getInt } from '../services/params.js';
-import { asyncHandler } from '../utils/http.js';
+import { getInt } from '../lib/params.js';
+import { ROLE, ACCOUNT_STATUS } from '../constants.js';
+import { effectivePerms, ALL_PERMS } from '../lib/permissions.js';
 
-/**
- * Xác thực: JWT chỉ mang sessionId; hiệu lực thật nằm ở bảng UserSession
- * => khóa tài khoản / đổi mật khẩu / thu hồi phiên có hiệu lực NGAY.
- */
 async function resolveUser(req) {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) return null;
@@ -20,7 +17,8 @@ async function resolveUser(req) {
   }
 
   const [row] = await query(
-    `SELECT s.sessionId, s.expiresAt, s.revokedAt, a.accountId, a.role, a.status, c.customerId, st.staffId
+    `SELECT s.sessionId, s.expiresAt, s.revokedAt, s.lastActiveAt, a.accountId, a.role, a.status, c.customerId, st.staffId, st.jobRole, a.totpEnabledAt,
+            (SELECT JSON_ARRAYAGG(JSON_OBJECT('permission', sp.permission, 'effect', sp.effect)) FROM StaffPermission sp WHERE sp.staffId = st.staffId AND a.role = 'STAFF') AS overrides
        FROM UserSession s
        JOIN Account a ON a.accountId = s.accountId
        LEFT JOIN Customer c ON c.accountId = a.accountId
@@ -30,33 +28,58 @@ async function resolveUser(req) {
   );
 
   if (!row || row.revokedAt || row.expiresAt <= new Date()) throw unauthorized('Phiên đăng nhập đã hết hạn', 'SESSION_EXPIRED');
-  if (row.status !== 'ACTIVE') throw unauthorized('Tài khoản không còn hoạt động', 'ACCOUNT_INACTIVE');
+  if (row.status !== ACCOUNT_STATUS.ACTIVE) throw unauthorized('Tài khoản không còn hoạt động', 'ACCOUNT_INACTIVE');
 
-  // Nhân viên/admin: hết hiệu lực sau N phút không thao tác (trượt)
-  if (row.role !== 'CUSTOMER') {
+  const idleMs = Date.now() - row.lastActiveAt;
+  if (row.role !== ROLE.CUSTOMER && idleMs > 60_000) {
     const idle = await getInt('STAFF_SESSION_IDLE_MINUTES');
     await query(`UPDATE UserSession SET lastActiveAt=NOW(), expiresAt = NOW() + INTERVAL ? MINUTE WHERE sessionId=?`, [idle, row.sessionId]);
+  } else if (row.role === ROLE.CUSTOMER && idleMs > 300_000) {
+    await query(`UPDATE UserSession SET lastActiveAt=NOW() WHERE sessionId=?`, [row.sessionId]);
   }
-  return { accountId: row.accountId, role: row.role, sessionId: row.sessionId, customerId: row.customerId, staffId: row.staffId };
+  const perms = effectivePerms(row.role, row.jobRole, row.overrides ?? []);
+  return {
+    accountId: row.accountId,
+    role: row.role,
+    sessionId: row.sessionId,
+    customerId: row.customerId,
+    staffId: row.staffId,
+    jobRole: row.jobRole,
+    perms,
+    totpEnabled: !!row.totpEnabledAt,
+  };
 }
 
-export const optionalAuth = asyncHandler(async (req, _res, next) => {
+export const optionalAuth = async (req, _res, next) => {
   req.user = await resolveUser(req);
   next();
-});
+};
 
-export const requireAuth = asyncHandler(async (req, _res, next) => {
+export const requireAuth = async (req, _res, next) => {
   req.user = await resolveUser(req);
   if (!req.user) throw unauthorized();
   next();
-});
+};
 
-/** Kiểm tra vai trò ở từng thao tác (ADMIN có toàn bộ quyền của STAFF). */
 export const requireRole = (...roles) => {
   const check = (req, _res, next) => (roles.includes(req.user.role) ? next() : next(forbidden()));
   check.docRoles = roles;
   return [requireAuth, check];
 };
+
+export const requirePerm = (perm) => {
+  if (!ALL_PERMS.includes(perm)) throw new Error(`Quyền không tồn tại: ${perm}`);
+  const check = (req, _res, next) => {
+    if (!req.user.perms.has(perm)) return next(forbidden('Bạn không có quyền thực hiện thao tác này', 'PERMISSION_DENIED'));
+    if (config.require2fa && !req.user.totpEnabled) return next(forbidden('Cần bật xác thực 2 lớp trước khi dùng chức năng này', 'TOTP_SETUP_REQUIRED'));
+    next();
+  };
+  check.docPerms = [perm];
+  check.docRoles = [ROLE.STAFF, ROLE.ADMIN];
+  return [requireAuth, check];
+};
+
+export const requireStaff = requireRole(ROLE.STAFF, ROLE.ADMIN);
 
 const customerOnly = (req, _res, next) => (req.user.customerId ? next() : next(forbidden('Chỉ khách hàng mới dùng được chức năng này')));
 customerOnly.docRoles = ['CUSTOMER'];

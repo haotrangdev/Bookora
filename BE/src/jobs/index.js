@@ -1,84 +1,89 @@
-import { query } from '../db.js';
-import { getInt } from '../services/params.js';
-import { processOutbox } from '../services/mailer.js';
+import PQueue from 'p-queue';
+import { withNamedLock } from '../db.js';
 import { config } from '../config.js';
-import { syncGhnCatalog } from '../modules/geo/geo.service.js';
-import { applyPromotions } from '../modules/promotion/promotion.service.js';
-import { expireDiscountCodes } from '../modules/discount/discount.service.js';
-import { expireUnpaidOrders } from '../modules/order/order.service.js';
-import { retryPendingShipments, syncShipments, autoReceiveReturned } from '../modules/shipment/shipment.service.js';
-import {
-  recomputeStockLevels,
-  createAutoPurchaseOrders,
-  autoClosePurchaseOrders,
-  cancelStaleVoucherDrafts,
-  sendLowStockDigest,
-} from '../modules/inventory/inventory.jobs.js';
+import { DAY_MS, HOUR_MS, MINUTE_MS } from '../utils/date.js';
+import { processOutbox } from '../lib/mailer.js';
+import { cleanupLogs } from './cleanup.js';
+import { cleanupAuth } from '../modules/auth/index.js';
+import { cleanupNotifications } from '../modules/notification/index.js';
+import { cleanupCarts, remindAbandonedCarts } from '../modules/cart/index.js';
+import { syncGhnCatalog } from '../modules/geo/index.js';
+import { applyPromotions } from '../modules/promotion/index.js';
+import { expireDiscountCodes, issueBirthdayCodes } from '../modules/discount/index.js';
+import { expireUnpaidOrders, cancelExpiredPickups } from '../modules/order/index.js';
+import { retryPendingShipments, syncShipments, flagReturnedAwaitingReceipt } from '../modules/shipment/index.js';
+import { runInventoryJobs } from '../modules/inventory/index.js';
+import { expireReturns, retryPendingPickups } from '../modules/returns/index.js';
+import { remindSupplierDebts } from '../modules/supplier/index.js';
+import { reconcileDaily } from '../modules/reconcile/index.js';
+import { autoCloseExceptions } from '../modules/exception/index.js';
+import { notifyNewEditions } from '../modules/follow/index.js';
+import { refreshEditionSold } from '../modules/catalog/index.js';
+import { notifyPreorders } from '../modules/preorder/index.js';
+import { reviewRisk } from '../modules/admin/index.js';
+import { remindReviews } from '../modules/review/index.js';
+import { flagOverdueTickets } from '../modules/support/index.js';
+import { logger } from '../lib/logger.js';
 
-/** Dọn dẹp định kỳ theo tham số: tài khoản chưa xác thực, giỏ hàng quá hạn, phiên hết hạn, token cũ. */
-async function cleanup() {
-  const unverifiedDays = await getInt('UNVERIFIED_ACCOUNT_TTL_DAYS');
-  const guestDays = await getInt('GUEST_CART_TTL_DAYS');
-  const memberDays = await getInt('MEMBER_CART_TTL_DAYS');
+const ghn = !!config.ghn.token;
 
-  const stale = `SELECT accountId FROM Account WHERE status='UNVERIFIED' AND role='CUSTOMER' AND createdAt < NOW() - INTERVAL ? DAY`;
-  await query(`DELETE FROM AuthToken WHERE accountId IN (${stale})`, [unverifiedDays]);
-  await query(`DELETE FROM UserSession WHERE accountId IN (${stale})`, [unverifiedDays]);
-  await query(`DELETE FROM Customer WHERE accountId IN (${stale})`, [unverifiedDays]);
-  await query(`DELETE FROM Account WHERE status='UNVERIFIED' AND role='CUSTOMER' AND createdAt < NOW() - INTERVAL ? DAY`, [unverifiedDays]);
+const allJobs = [
+  ['outbox', 15_000, processOutbox],
+  ['cleanup-logs', HOUR_MS, cleanupLogs],
+  ['cleanup-auth', HOUR_MS, cleanupAuth],
+  ['cleanup-notifications', HOUR_MS, cleanupNotifications],
+  ['cleanup-carts', HOUR_MS, cleanupCarts],
+  ['abandoned-cart-remind', 10 * MINUTE_MS, remindAbandonedCarts],
+  ['ghn-catalog', DAY_MS, syncGhnCatalog, ghn],
+  ['promotions', MINUTE_MS, applyPromotions],
+  ['discount-expire', MINUTE_MS, expireDiscountCodes],
+  ['birthday-codes', HOUR_MS, issueBirthdayCodes],
+  ['expire-orders', MINUTE_MS, expireUnpaidOrders],
+  ['pickup-expire', HOUR_MS, cancelExpiredPickups],
+  ['shipments-retry', MINUTE_MS, retryPendingShipments, ghn && config.ghn.autoCreate],
+  ['shipments-sync', 5 * MINUTE_MS, syncShipments, ghn],
+  ['returned-flag', HOUR_MS, flagReturnedAwaitingReceipt],
+  ['inventory', HOUR_MS, runInventoryJobs],
+  ['returns-expire', HOUR_MS, expireReturns],
+  ['return-pickups-retry', MINUTE_MS, retryPendingPickups, ghn && config.ghn.autoCreate],
+  ['risk-review', HOUR_MS, reviewRisk],
+  ['review-remind', 10 * MINUTE_MS, remindReviews],
+  ['ticket-overdue', HOUR_MS, flagOverdueTickets],
+  ['supplier-debt-remind', HOUR_MS, remindSupplierDebts],
+  ['reconcile-daily', 10 * MINUTE_MS, reconcileDaily],
+  ['exception-autoclose', HOUR_MS, autoCloseExceptions],
+  ['follow-new-editions', 10 * MINUTE_MS, notifyNewEditions],
+  ['preorder-notify', 10 * MINUTE_MS, notifyPreorders],
+  ['edition-sold', 5 * MINUTE_MS, refreshEditionSold],
+].map(([name, every, run, enabled = true]) => ({ name, every, run, enabled }));
 
-  await query(`DELETE FROM CartItem WHERE customerId IS NULL AND updatedAt < NOW() - INTERVAL ? DAY`, [guestDays]);
-  await query(
-    `DELETE ci FROM CartItem ci
-                 JOIN (SELECT customerId FROM CartItem WHERE customerId IS NOT NULL GROUP BY customerId
-                       HAVING MAX(updatedAt) < NOW() - INTERVAL ? DAY) x ON x.customerId = ci.customerId`,
-    [memberDays],
-  );
-
-  await query(`DELETE FROM UserSession WHERE expiresAt < NOW() - INTERVAL 7 DAY OR revokedAt < NOW() - INTERVAL 7 DAY`);
-  await query(`DELETE FROM AuthToken WHERE expiresAt < NOW() - INTERVAL 7 DAY`);
-  await query(`DELETE FROM LoginAttempt WHERE updatedAt < NOW() - INTERVAL 1 DAY`);
+export async function runJob(j) {
+  const startedAt = Date.now();
+  const ran = await withNamedLock(`bookora:job:${j.name}`, async () => {
+    try {
+      await j.run();
+    } finally {
+      const ms = Date.now() - startedAt;
+      if (ms > 60_000) logger.warn({ scope: `job:${j.name}`, ms }, 'job chạy lâu');
+    }
+    return true;
+  });
+  return ran ?? false;
 }
 
 export function startJobs() {
-  const safe = (name, fn) => () => fn().catch((e) => console.error(`[job:${name}]`, e.message));
-  const timers = [
-    setInterval(safe('outbox', processOutbox), 15_000),
-    setInterval(safe('cleanup', cleanup), 60 * 60_000),
-    // Danh mục địa giới GHN: mỗi 24 giờ (chỉ khi đã cấu hình token)
-    ...(config.ghn.token
-      ? [
-          setInterval(
-            safe('ghn-catalog', () => syncGhnCatalog()),
-            24 * 60 * 60_000,
-          ),
-        ]
-      : []),
-    // Khuyến mãi: áp dụng khi đến giờ, gỡ khi hết hạn, mã giảm giá hết hạn (mỗi phút)
-    setInterval(
-      safe('promotions', async () => {
-        await applyPromotions();
-        await expireDiscountCodes();
-      }),
-      60_000,
-    ),
-    // Đơn thanh toán trực tuyến quá hạn: hủy + trả hàng giữ + trả lượt mã (mỗi phút)
-    setInterval(safe('expire-orders', expireUnpaidOrders), 60_000),
-    // GHN_AUTO_CREATE=0 => không tự tạo vận đơn (kể cả job thử lại); nhân viên vẫn tạo tay qua POST /api/staff/orders/:id/shipment
-    ...(config.ghn.token && config.ghn.autoCreate ? [setInterval(safe('shipments-retry', retryPendingShipments), 60_000)] : []),
-    ...(config.ghn.token ? [setInterval(safe('shipments-sync', syncShipments), 5 * 60_000)] : []),
-    setInterval(safe('returned-auto', autoReceiveReturned), 60 * 60_000),
-    // Kho: tính lại tồn tối thiểu -> tự tạo phiếu đặt hàng -> dọn phiếu quá hạn -> email tóm tắt (mỗi giờ; email chỉ gửi một lần/ngày nhờ dedupeKey)
-    setInterval(
-      safe('inventory', async () => {
-        await recomputeStockLevels();
-        await createAutoPurchaseOrders();
-        await autoClosePurchaseOrders();
-        await cancelStaleVoucherDrafts();
-        await sendLowStockDigest();
-      }),
-      60 * 60_000,
-    ),
-  ];
-  return () => timers.forEach(clearInterval);
+  const queue = new PQueue({ concurrency: 3 });
+  const pending = new Set();
+  const fire = (j) => {
+    if (pending.has(j.name)) return;
+    pending.add(j.name);
+    queue
+      .add(() => runJob(j))
+      .catch((e) => logger.error({ err: e, scope: `job:${j.name}` }, 'job lỗi'))
+      .finally(() => pending.delete(j.name));
+  };
+  const active = allJobs.filter((j) => j.enabled);
+  const timers = active.map((j) => setInterval(() => fire(j), j.every));
+  fire(active.find((j) => j.name === 'edition-sold'));
+  return () => (timers.forEach(clearInterval), queue.clear());
 }

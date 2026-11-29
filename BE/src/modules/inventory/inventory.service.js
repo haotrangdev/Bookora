@@ -1,66 +1,15 @@
 import { query, withTx } from '../../db.js';
 import { uuid } from '../../utils/security.js';
-import { escapeLike, nameLike } from '../../utils/text.js';
-import { audit } from '../../services/audit.js';
+import { audit } from '../../lib/audit.js';
 import { notFound, unprocessable, conflict } from '../../utils/errors.js';
 import { resolveLines } from './lines.js';
 import { recomputeStockLevels } from './inventory.jobs.js';
-import { limitOffset, paged } from '../../utils/pagination.js';
+import { resolveLocation, pickFrom, receiveInto } from './location.service.js';
+import { SUPPLIER_STATUS, MOVEMENT_TYPE, MOVEMENT_REF } from '../../constants.js';
+import { recordMovement } from './movement.js';
+import { getInt } from '../../lib/params.js';
+import { lineProblem, OFF_HAND_MOVEMENTS } from './stocktake.rules.js';
 
-const PAGE_SIZE = 20;
-
-export async function listInventory({ q, filter, page }) {
-  const where = [],
-    params = [];
-  if (q) {
-    const n = nameLike(['w.title'], q);
-    where.push(`(${n.sql} OR e.isbn LIKE ?)`);
-    params.push(...n.params, `%${escapeLike(q)}%`);
-  }
-  if (filter === 'below_min') where.push('i.qtyAvailable < i.minStockLevel');
-  if (filter === 'out_of_stock') where.push('i.qtyAvailable = 0');
-  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const from = `FROM Inventory i JOIN Edition e ON e.editionId = i.editionId JOIN Work w ON w.workId = e.workId JOIN Publisher p ON p.publisherId = e.publisherId`;
-  const [{ total }] = await query(`SELECT COUNT(*) AS total ${from} ${w}`, params);
-  const items = await query(
-    `SELECT e.editionId, e.isbn, w.title, p.name AS publisher, e.businessStatus, e.costPrice,
-            i.qtyOnHand, i.qtyReserved, i.qtyAvailable, i.qtyPendingInspection, i.minStockLevel, i.reorderQty,
-            i.defaultSupplierId, i.minStockOverridden, i.reorderOverridden, i.supplierOverridden,
-            (i.qtyAvailable < i.minStockLevel) AS belowMin
-       ${from} ${w} ORDER BY belowMin DESC, w.title LIMIT ? OFFSET ?`,
-    [...params, ...limitOffset(page, PAGE_SIZE)],
-  );
-  return paged(
-    items.map((r) => ({ ...r, belowMin: !!r.belowMin })),
-    total,
-    page,
-    PAGE_SIZE,
-  );
-}
-
-export async function getInventory(editionId) {
-  const [row] = await query(
-    `SELECT e.editionId, e.isbn, w.title, e.businessStatus, e.costPrice, i.*
-       FROM Inventory i JOIN Edition e ON e.editionId = i.editionId JOIN Work w ON w.workId = e.workId WHERE i.editionId = ?`,
-    [editionId],
-  );
-  if (!row) throw notFound('Không tìm thấy ấn bản');
-  return row;
-}
-
-export async function listMovements(editionId, page) {
-  const [{ total }] = await query('SELECT COUNT(*) AS total FROM StockMovement WHERE editionId = ?', [editionId]);
-  const items = await query(
-    `SELECT m.movementId, m.movementType, m.quantity, m.qtyAfter, m.referenceType, m.referenceId, m.reason, m.createdAt,
-            st.fullName AS performedByName
-       FROM StockMovement m LEFT JOIN Staff st ON st.staffId = m.performedBy
-      WHERE m.editionId = ? ORDER BY m.createdAt DESC, m.movementId LIMIT ? OFFSET ?`,
-    [editionId, ...limitOffset(page, PAGE_SIZE)],
-  );
-  return paged(items, total, page, PAGE_SIZE);
-}
-
-/** Ghi đè tồn tối thiểu / số lượng đặt lại / nhà cung cấp mặc định (giá trị ghi đè không bị tính lại). */
 export async function updateSettings(actor, editionId, d) {
   return withTx(async (conn) => {
     const [cur] = await query('SELECT * FROM Inventory WHERE editionId = ? FOR UPDATE', [editionId], conn);
@@ -68,7 +17,7 @@ export async function updateSettings(actor, editionId, d) {
     if (d.defaultSupplierId) {
       const [s] = await query('SELECT status FROM Supplier WHERE supplierId = ?', [d.defaultSupplierId], conn);
       if (!s) throw notFound('Không tìm thấy nhà cung cấp');
-      if (s.status !== 'ACTIVE') throw unprocessable('Nhà cung cấp đã ngừng hợp tác', 'SUPPLIER_INACTIVE');
+      if (s.status !== SUPPLIER_STATUS.ACTIVE) throw unprocessable('Nhà cung cấp đã ngừng hợp tác', 'SUPPLIER_INACTIVE');
     }
     const sets = [],
       params = [];
@@ -100,84 +49,141 @@ export async function updateSettings(actor, editionId, d) {
   });
 }
 
-/**
- * Kiểm kê / điều chỉnh tồn kho (client quét mã vạch rồi gửi ISBN + số đếm thực tế).
- * Mỗi dòng đặt lại tồn thực tế; chênh lệch ghi vào nhật ký biến động và trả về như phiếu chênh lệch.
- * type: ADJUST (kiểm kê) hoặc DAMAGE (hư hỏng, chỉ giảm). Ấn bản "Ngừng kinh doanh" vẫn được điều chỉnh.
- * Nếu tồn mới < số đã giữ cho đơn hàng thì chặn cả đợt (việc tự hủy đơn đặt muộn nhất + hoàn tiền làm cùng module đặt hàng).
- */
-export async function adjustStock(actor, { reason, lines }) {
+export function assertCountedAt(countedAt, maxHours) {
+  const t = new Date(countedAt).getTime();
+  if (t > Date.now() + 60_000) throw unprocessable('Thời điểm đếm không được ở tương lai', 'INVALID_COUNTED_AT');
+  if (maxHours > 0 && t < Date.now() - maxHours * 3600_000)
+    throw unprocessable(`Thời điểm đếm quá cũ (tối đa ${maxHours} giờ trước), hãy kiểm kê lại`, 'INVALID_COUNTED_AT');
+}
+
+export async function openStockTakeOf(conn, editionIds) {
+  if (!editionIds.length) return [];
+  const rows = await query(
+    `SELECT DISTINCT t.stockTakeCode FROM StockTakeLine l JOIN StockTake t ON t.stockTakeId = l.stockTakeId
+      WHERE l.editionId IN (?) AND t.status IN ('COUNTING','SUBMITTED') ORDER BY t.stockTakeCode LIMIT 5`,
+    [editionIds],
+    conn,
+  );
+  return rows.map((r) => r.stockTakeCode);
+}
+
+export const movedSince = async (conn, editionId, at) => {
+  const [{ m }] = await query(
+    `SELECT COALESCE(SUM(quantity), 0) AS m FROM StockMovement WHERE editionId = ? AND createdAt > ? AND movementType NOT IN ${OFF_HAND_MOVEMENTS}`,
+    [editionId, new Date(at)],
+    conn,
+  );
+  return Number(m);
+};
+
+export async function applyCounts(conn, actor, { batchId, reason, rows }) {
+  const report = [],
+    problems = [];
+  for (const r of [...rows].sort((a, b) => a.editionId.localeCompare(b.editionId))) {
+    const [inv] = await query('SELECT qtyOnHand, qtyReserved FROM Inventory WHERE editionId = ? FOR UPDATE', [r.editionId], conn);
+    if (!inv) throw unprocessable(`Thiếu dòng Inventory cho ${r.isbn ?? r.editionId}`, 'INVENTORY_MISSING');
+    const moved = r.countedAt ? await movedSince(conn, r.editionId, r.countedAt) : 0;
+    const expected = inv.qtyOnHand - moved,
+      diff = r.counted - expected,
+      actual = inv.qtyOnHand + diff;
+    const line = { editionId: r.editionId, isbn: r.isbn, title: r.title, type: r.type, before: inv.qtyOnHand, after: actual, diff };
+    if (r.countedAt) Object.assign(line, { counted: r.counted, expectedAtCount: expected, movedSince: moved });
+    const problem = lineProblem({ type: r.type, counted: r.counted, moved, diff, actual, reserved: inv.qtyReserved });
+    if (problem) {
+      problems.push({ isbn: r.isbn, ...problem });
+      continue;
+    }
+    report.push(line);
+    if (diff === 0) continue;
+    const ref = { editionId: r.editionId, quantity: Math.abs(diff), referenceType: MOVEMENT_REF.STOCK_TAKE, referenceId: batchId };
+    if (diff < 0) await pickFrom(conn, actor, r.loc, ref);
+    await query('UPDATE Inventory SET qtyOnHand = ? WHERE editionId = ?', [actual, r.editionId], conn);
+    await recordMovement(conn, {
+      editionId: r.editionId,
+      type: r.type,
+      quantity: diff,
+      qtyAfter: actual,
+      refType: MOVEMENT_REF.STOCK_TAKE,
+      refId: batchId,
+      reason,
+      actor,
+    });
+    if (diff > 0) await receiveInto(conn, actor, r.loc, ref);
+  }
+  return { report, problems };
+}
+
+export async function adjustStock(actor, { reason, lines, countedAt }) {
+  if (countedAt) assertCountedAt(countedAt, await getInt('STOCKTAKE_MAX_AGE_HOURS'));
   return withTx(async (conn) => {
     const { resolved, errors } = await resolveLines(
       conn,
-      lines.map((l) => ({ editionId: l.editionId, isbn: l.isbn, quantity: l.actualQty })),
+      lines.map((l) => ({ editionId: l.editionId, isbn: l.isbn, sku: l.sku, quantity: l.actualQty })),
       { needCost: false, allowDiscontinued: true },
     );
     if (errors.length) throw unprocessable('Có dòng hàng không hợp lệ', 'INVALID_LINES', errors);
-    const typeByEdition = new Map(resolved.map((r, i) => [r.editionId, lines[i].type])); // không dòng nào bị loại nên thứ tự khớp
+    const locked = await openStockTakeOf(
+      conn,
+      resolved.map((r) => r.editionId),
+    );
+    if (locked.length)
+      throw conflict(`Có sách đang nằm trong phiếu kiểm kê chưa kết thúc: ${locked.join(', ')}`, 'EDITION_IN_STOCKTAKE', { stockTakes: locked });
+    const rows = [];
+    for (const [i, r] of resolved.entries())
+      rows.push({
+        editionId: r.editionId,
+        isbn: r.isbn,
+        title: r.title,
+        counted: r.quantity,
+        countedAt,
+        type: lines[i].type,
+        loc: await resolveLocation(conn, lines[i]),
+      });
     const batchId = uuid();
-    const report = [],
-      problems = [];
-
-    for (const r of [...resolved].sort((a, b) => a.editionId.localeCompare(b.editionId))) {
-      // khóa theo thứ tự cố định
-      const type = typeByEdition.get(r.editionId);
-      const [inv] = await query('SELECT qtyOnHand, qtyReserved FROM Inventory WHERE editionId = ? FOR UPDATE', [r.editionId], conn);
-      const actual = r.quantity,
-        diff = actual - inv.qtyOnHand;
-      const line = { editionId: r.editionId, isbn: r.isbn, title: r.title, type, before: inv.qtyOnHand, after: actual, diff };
-      if (type === 'DAMAGE' && diff > 0) {
-        problems.push({ isbn: r.isbn, code: 'DAMAGE_INCREASE', message: 'Hư hỏng chỉ được làm giảm tồn kho' });
-        continue;
-      }
-      if (actual < inv.qtyReserved) {
-        problems.push({
-          isbn: r.isbn,
-          code: 'BELOW_RESERVED',
-          message: `Tồn mới (${actual}) thấp hơn số đang giữ cho đơn hàng (${inv.qtyReserved})`,
-          reserved: inv.qtyReserved,
-        });
-        continue;
-      }
-      report.push(line);
-      if (diff === 0) continue;
-      await query('UPDATE Inventory SET qtyOnHand = ? WHERE editionId = ?', [actual, r.editionId], conn);
-      await query(
-        `INSERT INTO StockMovement (movementId, editionId, movementType, quantity, qtyAfter, referenceType, referenceId, reason, performedBy)
-                   VALUES (?,?,?,?,?,?,?,?,?)`,
-        [uuid(), r.editionId, type, diff, actual, 'STOCK_TAKE', batchId, reason, actor.staffId],
-        conn,
-      );
-    }
-    if (problems.length) throw conflict('Không thể điều chỉnh: có dòng vi phạm', 'ADJUST_REJECTED', problems); // rollback cả đợt
+    const { report, problems } = await applyCounts(conn, actor, { batchId, reason, rows });
+    if (problems.length) throw conflict('Không thể điều chỉnh: có dòng vi phạm', 'ADJUST_REJECTED', problems);
     await audit(conn, { actorId: actor.accountId, action: 'STOCK_TAKE', entityType: 'STOCK_TAKE', entityId: batchId, newValue: { lines: report }, reason });
     return { batchId, changed: report.filter((l) => l.diff !== 0).length, lines: report };
   });
 }
 
-/**
- * Kiểm hàng "chờ kiểm" (hoàn về / trả hàng): cuốn nguyên vẹn cộng vào tồn thực tế, cuốn hư hỏng bị loại khỏi hàng chờ kiểm.
- * (Việc đưa hàng vào "chờ kiểm" sẽ do module đơn hàng/trả hàng thực hiện.)
- */
 export async function inspectPending(actor, editionId, { goodQty, damagedQty, reason }) {
   return withTx(async (conn) => {
     const [inv] = await query('SELECT qtyOnHand, qtyPendingInspection FROM Inventory WHERE editionId = ? FOR UPDATE', [editionId], conn);
     if (!inv) throw notFound('Không tìm thấy ấn bản');
     if (goodQty + damagedQty > inv.qtyPendingInspection) throw unprocessable(`Chỉ có ${inv.qtyPendingInspection} cuốn đang chờ kiểm`, 'EXCEEDS_PENDING');
     const qtyAfter = inv.qtyOnHand + goodQty;
+    const inspectionId = uuid();
     await query(
       'UPDATE Inventory SET qtyPendingInspection = qtyPendingInspection - ?, qtyOnHand = ? WHERE editionId = ?',
       [goodQty + damagedQty, qtyAfter, editionId],
       conn,
     );
-    if (goodQty > 0) {
-      await query(
-        `INSERT INTO StockMovement (movementId, editionId, movementType, quantity, qtyAfter, referenceType, reason, performedBy) VALUES (?,?,?,?,?,?,?,?)`,
-        [uuid(), editionId, 'RESTORE', goodQty, qtyAfter, 'INSPECTION', reason ?? 'Kiểm hàng chờ kiểm: còn nguyên vẹn', actor.staffId],
-        conn,
-      );
+    const moves = [
+      [MOVEMENT_TYPE.RESTORE, goodQty, 'Kiểm hàng chờ kiểm: còn nguyên vẹn'],
+      [MOVEMENT_TYPE.WRITE_OFF, -damagedQty, 'Kiểm hàng chờ kiểm: hư hỏng, loại khỏi kho'],
+    ];
+    for (const [type, quantity, fallback] of moves) {
+      if (!quantity) continue;
+      await recordMovement(conn, {
+        editionId,
+        type,
+        quantity,
+        qtyAfter,
+        refType: MOVEMENT_REF.INSPECTION,
+        refId: inspectionId,
+        reason: reason ?? fallback,
+        actor,
+      });
     }
-    await audit(conn, { actorId: actor.accountId, action: 'INSPECT', entityType: 'INVENTORY', entityId: editionId, newValue: { goodQty, damagedQty }, reason });
-    return { editionId, qtyOnHand: qtyAfter, qtyPendingInspection: inv.qtyPendingInspection - goodQty - damagedQty };
+    await audit(conn, {
+      actorId: actor.accountId,
+      action: 'INSPECT',
+      entityType: 'INVENTORY',
+      entityId: editionId,
+      newValue: { inspectionId, goodQty, damagedQty },
+      reason,
+    });
+    return { inspectionId, editionId, qtyOnHand: qtyAfter, qtyPendingInspection: inv.qtyPendingInspection - goodQty - damagedQty };
   });
 }

@@ -1,20 +1,12 @@
 {
   "permissions": {
-    "allow": [
-      "Bash(npm run dev)",
-      "Bash(npm test)",
-      "Bash(npm run check)",
-      "Bash(npm run lint:fix)",
-      "Bash(npm run format)",
-      "Bash(npm run snapshot:*)",
-      "Bash(node --check:*)",
-      "Bash(git status)",
-      "Bash(git diff:*)"
-    ],
     "deny": [
+      "Read(./BE/node_modules/**)",
+      "Read(./BE/package-lock.json)",
+      "Read(./BE/uploads/**)",
+      "Read(./BE/storage/**)",
       "Read(./BE/.env)",
-      "Bash(rm -rf:*)",
-      "Bash(git push:*)"
+      "Read(./BE/.env.*.local)"
     ]
   }
 }

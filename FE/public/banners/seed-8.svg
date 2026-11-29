@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="500" viewBox="0 0 600 500">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#047669"/></linearGradient></defs>
+<rect width="600" height="500" fill="url(#g)"/>
+<circle cx="528" cy="75" r="275" fill="#fff" opacity=".1"/>
+<circle cx="432" cy="500" r="225" fill="#fff" opacity=".08"/>
+<g font-family="Inter,'Segoe UI',Arial,sans-serif" fill="#fff" font-weight="700">
+<text x="42" y="250" font-size="75">Combo</text>
+<text x="42" y="325" font-size="32.5" font-weight="400" opacity=".92">Mua bộ, giá tốt</text>
+</g>
+</svg>

@@ -1,0 +1,9 @@
+node_modules
+test
+docs
+storage
+uploads/covers/*
+!uploads/covers/default.webp
+.env*
+!.env.example
+openapi.json

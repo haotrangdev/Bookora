@@ -1,3 +1,6 @@
 node_modules
-uploads
+openapi.json
 package-lock.json
+storage
+uploads
+*.md

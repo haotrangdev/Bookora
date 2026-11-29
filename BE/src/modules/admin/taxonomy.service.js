@@ -1,11 +1,7 @@
 import { query, withTx } from '../../db.js';
-import { audit } from '../../services/audit.js';
+import { audit } from '../../lib/audit.js';
 import { conflict, notFound, unprocessable } from '../../utils/errors.js';
-import { nameLike } from '../../utils/text.js';
 import { uuid } from '../../utils/security.js';
-import { limitOffset, paged } from '../../utils/pagination.js';
-
-const PAGE_SIZE = 50;
 
 export const TAXONOMY = {
   categories: {
@@ -36,15 +32,6 @@ async function checkCategory(conn, def, id, d) {
     const [{ n }] = await query('SELECT COUNT(*) AS n FROM Category WHERE parentId = ?', [id], conn);
     if (n) throw unprocessable('Thể loại đang có thể loại con nên không thể trở thành thể loại con', 'INVALID_PARENT');
   }
-}
-
-export async function listItems(def, { q, page }) {
-  const n = q ? nameLike(['name'], q) : null;
-  const where = q ? `WHERE ${n.sql}` : '',
-    params = q ? n.params : [];
-  const [{ total }] = await query(`SELECT COUNT(*) AS total FROM ${def.table} ${where}`, params);
-  const items = await query(`SELECT * FROM ${def.table} ${where} ORDER BY name LIMIT ? OFFSET ?`, [...params, ...limitOffset(page, PAGE_SIZE)]);
-  return paged(items, total, page, PAGE_SIZE);
 }
 
 export async function createItem(actor, def, d) {
