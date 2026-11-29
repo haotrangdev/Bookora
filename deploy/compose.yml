@@ -25,7 +25,7 @@ services:
     volumes:
       - ./migrations:/flyway/sql:ro
   backup:
-    image: mysql:8.0.46
+    image: mysql:26.10.0.1
     profiles: [tools]
     env_file: .env
     entrypoint: ["sh", "-c", "MYSQL_PWD=$$DB_PASSWORD exec mysqldump -h$$DB_HOST -P$${DB_PORT:-3306} -u$$DB_USER --single-transaction --routines --triggers $$DB_NAME"]
